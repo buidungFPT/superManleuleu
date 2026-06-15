@@ -1,0 +1,13 @@
+yt-dlp
+faster-whisper
+edge-tts
+deep-translator
+srt
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
+# Giu nhac nen goc
+demucs
+soundfile
+torch
+# Giao dien web
+gradio

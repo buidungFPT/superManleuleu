@@ -1,0 +1,30 @@
+# Moi truong ao + thu vien (tai lai bang: pip install -r requirements.txt)
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# File sinh ra khi chay tool (video, audio tam, model cache)
+work/
+output/
+*.mp4
+*.wav
+*.mp3
+*.srt
+*.png
+
+# Model AI tai ve
+*.th
+*.pt
+*.bin
+
+# He dieu hanh / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
