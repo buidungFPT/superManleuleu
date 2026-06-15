@@ -91,7 +91,8 @@ class Options:
     hook_secs: float = 3.0
     cta: str = ""                 # chu keu goi cuoi video (de trong = khong)
     cta_secs: float = 3.0
-    seo: bool = False             # xuat file title + hashtag + mo ta
+    seo: bool = False             # tao goi SEO (de hien tren giao dien)
+    seo_file: bool = False        # ngoai hien thi, con luu thanh file output/<name>.txt
     seo_ai: bool = True           # dung Gemini neu co GEMINI_API_KEY, khong thi heuristic
     gemini_model: str = ""        # mac dinh lay tu env GEMINI_MODEL hoac gemini-2.5-flash
 
@@ -487,6 +488,7 @@ def _heuristic_seo(text_vi):
 
 def _gemini_seo(text_vi, key, model):
     """Goi Gemini de sinh title/hook/mo ta/hashtag hap dan (tieng Viet)."""
+    import time
     # pyrefly: ignore [missing-import]
     from google import genai
     client = genai.Client(api_key=key)
@@ -497,7 +499,17 @@ def _gemini_seo(text_vi, key, model):
         "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt cách nhau bởi dấu cách). "
         "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
     )
-    resp = client.models.generate_content(model=model, contents=prompt)
+    # Thu lai vai lan vi Gemini hay bao 503/429 tam thoi
+    last = None
+    for attempt in range(3):
+        try:
+            resp = client.models.generate_content(model=model, contents=prompt)
+            break
+        except Exception as e:
+            last = e
+            time.sleep(3 * (attempt + 1))
+    else:
+        raise last
     raw = (resp.text or "").strip()
     # cat phan JSON
     a, b = raw.find("{"), raw.rfind("}")
@@ -511,30 +523,41 @@ def _gemini_seo(text_vi, key, model):
 
 
 def generate_seo(segments, name, opts):
+    """Sinh goi SEO. Che do AI: khong co key HOAC key loi -> tra None (khong xuat).
+    Chi dung ban heuristic khi nguoi dung CO Y tat 'Dung AI Gemini' (seo_ai=False)."""
     log("  Tao goi SEO (title + hashtag + mo ta)...")
     text_vi = " ".join(s.get("vi", "") for s in segments).strip()
     data = None
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if opts.seo_ai and key:
+    if opts.seo_ai:
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not key:
+            log("    Chua co GEMINI_API_KEY -> KHONG xuat goi SEO.")
+            return None
         model = opts.gemini_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         try:
             data = _gemini_seo(text_vi, key, model)
             log(f"    Da dung Gemini ({model}).")
         except Exception as e:
-            log(f"    Gemini loi ({e}) -> dung ban mien phi.")
-    if not data:
-        if opts.seo_ai and not key:
-            log("    Chua co GEMINI_API_KEY -> dung ban mien phi (heuristic).")
+            log(f"    Gemini loi ({e}) -> KHONG xuat goi SEO.")
+            return None
+    else:
         data = _heuristic_seo(text_vi)
 
-    out = OUTPUT / f"{name}.txt"
-    out.write_text(
+    formatted = (
         f"TIÊU ĐỀ:\n{data['title']}\n\n"
         f"HOOK (3s đầu):\n{data['hook']}\n\n"
         f"MÔ TẢ:\n{data['description']}\n\n"
-        f"HASHTAG:\n{data['hashtags']}\n",
-        encoding="utf-8")
-    log(f"    Da luu: {out}")
+        f"HASHTAG:\n{data['hashtags']}\n"
+    )
+    data["formatted"] = formatted
+    # Luon ghi vao thu muc work de giao dien doc & hien thi (khong phai file output)
+    (WORK / name).mkdir(parents=True, exist_ok=True)
+    (WORK / name / "seo.txt").write_text(formatted, encoding="utf-8")
+    # Chi luu ra file output khi nguoi dung that su muon
+    if opts.seo_file:
+        out = OUTPUT / f"{name}.txt"
+        out.write_text(formatted, encoding="utf-8")
+        log(f"    Da luu file: {out}")
     return data
 
 
@@ -699,7 +722,7 @@ def process_one(url, name, opts: Options):
     # SEO + auto hook (truoc khi render de co the chen hook)
     if opts.seo or (opts.auto_hook and not opts.hook):
         seo_data = generate_seo(segments, name, opts)
-        if opts.auto_hook and not opts.hook:
+        if seo_data and opts.auto_hook and not opts.hook:
             opts.hook = seo_data.get("hook", "")
 
     dub = build_dub_track(segments, opts.voice, workdir, opts.rate, opts.pitch)
@@ -776,7 +799,8 @@ def main():
         rate=args.rate, pitch=args.pitch,
         auto_gender=args.auto_gender, sub_size=args.sub_size,
         trim_silence=args.trim_silence, hook=args.hook, auto_hook=args.auto_hook,
-        cta=args.cta, seo=args.seo, seo_ai=not args.no_seo_ai, gemini_model=args.gemini_model,
+        cta=args.cta, seo=args.seo, seo_file=args.seo, seo_ai=not args.no_seo_ai,
+        gemini_model=args.gemini_model,
         sub=not args.no_sub, keep_music=args.keep_music, music_vol=args.music_vol,
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,

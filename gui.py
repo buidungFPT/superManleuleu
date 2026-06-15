@@ -14,7 +14,7 @@ from contextlib import redirect_stdout, redirect_stderr
 # pyrefly: ignore [missing-import]
 import gradio as gr
 
-from remake import (Options, process_one, get_channel_videos, _synth, WORK, OUTPUT,
+from remake import (Options, process_one, get_channel_videos, _synth, WORK,
                     apply_unique_preset, resolve_scale, DEFAULT_VOICE, MALE_VOICE)
 
 VOICES = [
@@ -47,7 +47,7 @@ def _preview_voice(voice, rate_pct, pitch_hz):
 def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
          keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
          grade, mirror, speed, normalize,
-         trim_silence, hook, auto_hook, cta, seo, seo_ai, gemini_model):
+         trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -59,7 +59,8 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         scale=scale, fps=int(fps), grade=grade, mirror=mirror,
         speed=float(speed), normalize_audio=normalize,
         trim_silence=trim_silence, hook=hook.strip(), auto_hook=auto_hook,
-        cta=cta.strip(), seo=seo, seo_ai=seo_ai, gemini_model=gemini_model.strip(),
+        cta=cta.strip(), seo=seo, seo_file=seo_file, seo_ai=seo_ai,
+        gemini_model=gemini_model.strip(),
     )
     if unique:
         apply_unique_preset(opts)
@@ -77,7 +78,8 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         if out:
             last_video = str(out)
             all_files.append(str(out))
-            txt = OUTPUT / f"{nm}.txt"
+            # Doc SEO tu thu muc work (luon co neu tao thanh cong), khong phu thuoc file output
+            txt = WORK / nm / "seo.txt"
             if txt.exists():
                 seo_text = txt.read_text(encoding="utf-8")
 
@@ -163,8 +165,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     auto_hook = gr.Checkbox(value=False, label="Tự sinh hook từ nội dung")
                 cta = gr.Textbox(label="CTA cuối video (vd: Theo dõi xem phần 2 — để trống nếu không)", value="")
                 with gr.Row():
-                    seo = gr.Checkbox(value=False, label="Xuất gói SEO (title + hashtag + mô tả)")
-                    seo_ai = gr.Checkbox(value=True, label="Dùng AI Gemini (cần đặt biến môi trường GEMINI_API_KEY)")
+                    seo = gr.Checkbox(value=True, label="Tạo gói SEO (hiện bên phải để copy)")
+                    seo_file = gr.Checkbox(value=False, label="Lưu thành file (ngoài hiển thị)")
+                seo_ai = gr.Checkbox(value=True, label="Dùng AI Gemini (cần GEMINI_API_KEY; không có/lỗi key → không tạo)")
                 gemini_model = gr.Textbox(label="Model Gemini (để trống = gemini-2.5-flash)", value="")
                 gr.Markdown("*Chưa có GEMINI_API_KEY thì tự dùng bản miễn phí (bản nháp). Lấy key tại aistudio.google.com.*")
 
@@ -183,7 +186,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
         inputs=[url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                 keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
                 grade, mirror, speed, normalize,
-                trim_silence, hook, auto_hook, cta, seo, seo_ai, gemini_model],
+                trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model],
         outputs=[out_video, out_files, out_seo, out_log],
     )
 
