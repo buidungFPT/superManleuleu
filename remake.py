@@ -314,15 +314,25 @@ def detect_genders(wav16k, segments, opts):
 # ---------------- Buoc 4: Dich ----------------
 def translate_segments(segments):
     log("Buoc 4: Dich Trung -> Viet...")
+    import time
     # pyrefly: ignore [missing-import]
     from deep_translator import GoogleTranslator
     tr = GoogleTranslator(source="zh-CN", target="vi")
     for i, s in enumerate(segments):
-        try:
-            s["vi"] = tr.translate(s["text"]) or s["text"]
-        except Exception as e:
-            log(f"  Loi dich doan {i}: {e} -> giu nguyen")
-            s["vi"] = s["text"]
+        s["vi"] = None
+        # Thu lai vai lan: video dai goi hang tram lan, Google free hay chan tam thoi
+        for attempt in range(3):
+            try:
+                out = tr.translate(s["text"])
+                if out:
+                    s["vi"] = out
+                    break
+            except Exception as e:
+                if attempt == 0:
+                    log(f"  Doan {i} dich loi ({str(e)[:50]}), thu lai...")
+                time.sleep(2 * (attempt + 1))
+        if not s["vi"]:
+            s["vi"] = s["text"]  # giu nguyen neu that bai han
         print(f"    {s['text']}  =>  {s['vi']}", flush=True)
     return segments
 
@@ -388,10 +398,20 @@ def build_dub_track(segments, voice, workdir, rate="+0%", pitch="+0Hz"):
 
         raw = clips_dir / f"raw_{i}.mp3"
         seg_voice = s.get("voice") or voice   # giong rieng theo doan (neu auto-gender)
-        try:
-            asyncio.run(_synth(s["vi"], seg_voice, raw, rate, pitch))
-        except Exception as e:
-            log(f"  TTS loi doan {i}: {e}")
+        # Thu lai vai lan: video dai goi TTS hang tram lan, doi khi loi mang
+        import time as _t
+        ok = False
+        for attempt in range(3):
+            try:
+                asyncio.run(_synth(s["vi"], seg_voice, raw, rate, pitch))
+                ok = True
+                break
+            except Exception as e:
+                if attempt == 0:
+                    log(f"  TTS doan {i} loi ({str(e)[:50]}), thu lai...")
+                _t.sleep(2 * (attempt + 1))
+        if not ok:
+            log(f"  TTS doan {i} that bai han -> de im lang.")
             raw = None
 
         fitted = clips_dir / f"clip_{i}.wav"
@@ -729,6 +749,9 @@ def process_one(url, name, opts: Options):
 
     final_audio = dub
     if opts.keep_music:
+        vdur = ffprobe_duration(video)
+        if vdur > 900:  # > 15 phut
+            log(f"  CANH BAO: video dai ~{int(vdur/60)} phut, tach nhac nen (Demucs CPU) se RAT lau / co the tran RAM.")
         try:
             music = separate_music(video, workdir)
             final_audio = mix_audio(dub, music, opts.music_vol, workdir / "final_audio.wav")

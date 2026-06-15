@@ -8,6 +8,8 @@ Roi mo trinh duyet tai dia chi hien ra (mac dinh http://127.0.0.1:7860).
 
 import asyncio
 import io
+import threading
+import time
 import traceback
 from contextlib import redirect_stdout, redirect_stderr
 
@@ -68,48 +70,52 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
     links = [ln.strip() for ln in url.splitlines() if ln.strip()]
 
     buf = io.StringIO()
-    last_video = None
-    all_files = []
-    seo_text = ""
+    state = {"video": None, "files": [], "seo": ""}
 
     def _do(u, nm):
-        nonlocal last_video, seo_text
         out = process_one(u, nm, opts)
         if out:
-            last_video = str(out)
-            all_files.append(str(out))
-            # Doc SEO tu thu muc work (luon co neu tao thanh cong), khong phu thuoc file output
+            state["video"] = str(out)
+            state["files"].append(str(out))
             txt = WORK / nm / "seo.txt"
             if txt.exists():
-                seo_text = txt.read_text(encoding="utf-8")
+                state["seo"] = txt.read_text(encoding="utf-8")
 
-    try:
-        with redirect_stdout(buf), redirect_stderr(buf):
-            if len(links) > 1:
-                # Nhieu link -> chay tung video mot
-                for idx, u in enumerate(links, 1):
-                    print(f"\n===== VIDEO {idx}/{len(links)} =====")
-                    try:
-                        _do(u, f"{name}_{idx}")
-                    except Exception as e:
-                        print(f"  Loi video {idx}: {e}")
-            elif int(batch) > 0:
-                # 1 link kenh -> N video moi nhat
-                urls = get_channel_videos(links[0], int(batch))
-                for idx, u in enumerate(urls, 1):
-                    print(f"\n===== VIDEO {idx}/{len(urls)} =====")
-                    try:
-                        _do(u, f"{name}_{idx}")
-                    except Exception as e:
-                        print(f"  Loi video {idx}: {e}")
-            elif links:
-                _do(links[0], name)
-            else:
-                print("Chua nhap link nao.")
-    except Exception:
-        buf.write("\n" + traceback.format_exc())
+    def worker():
+        try:
+            with redirect_stdout(buf), redirect_stderr(buf):
+                if len(links) > 1:
+                    for idx, u in enumerate(links, 1):
+                        print(f"\n===== VIDEO {idx}/{len(links)} =====")
+                        try:
+                            _do(u, f"{name}_{idx}")
+                        except Exception as e:
+                            print(f"  Loi video {idx}: {e}")
+                elif int(batch) > 0:
+                    urls = get_channel_videos(links[0], int(batch))
+                    for idx, u in enumerate(urls, 1):
+                        print(f"\n===== VIDEO {idx}/{len(urls)} =====")
+                        try:
+                            _do(u, f"{name}_{idx}")
+                        except Exception as e:
+                            print(f"  Loi video {idx}: {e}")
+                elif links:
+                    _do(links[0], name)
+                else:
+                    print("Chua nhap link nao.")
+        except Exception:
+            buf.write("\n" + traceback.format_exc())
+
+    # Chay trong luong nen, vua chay vua day log ra giao dien (tien trinh truc tiep)
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    while t.is_alive():
+        # chi cap nhat nhat ky trong khi chay (video/seo ra o cuoi)
+        yield gr.update(), gr.update(), gr.update(), buf.getvalue()
+        time.sleep(0.7)
+    t.join()
     # (video xem truoc, danh sach file tai, goi SEO, nhat ky)
-    return last_video, all_files, seo_text, buf.getvalue()
+    yield state["video"], state["files"], state["seo"], buf.getvalue()
 
 
 with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
