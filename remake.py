@@ -84,6 +84,16 @@ class Options:
     speed: float = 1.0            # doi toc do nhe (vd 1.04) -> doi so frame/thoi luong
     normalize_audio: bool = True  # chuan hoa do to chuan nen tang (loudnorm ~ -14 LUFS)
     strip_meta: bool = True       # xoa metadata goc
+    # --- Tang tuong tac / SEO ---
+    trim_silence: bool = False    # cat khoang lang dau video -> vao thang noi dung
+    hook: str = ""                # chu hook chen 3s dau (de trong = khong)
+    auto_hook: bool = False       # tu sinh hook tu noi dung (neu hook de trong)
+    hook_secs: float = 3.0
+    cta: str = ""                 # chu keu goi cuoi video (de trong = khong)
+    cta_secs: float = 3.0
+    seo: bool = False             # xuat file title + hashtag + mo ta
+    seo_ai: bool = True           # dung Gemini neu co GEMINI_API_KEY, khong thi heuristic
+    gemini_model: str = ""        # mac dinh lay tu env GEMINI_MODEL hoac gemini-2.5-flash
 
 
 def apply_unique_preset(opts: "Options"):
@@ -159,6 +169,7 @@ def ffprobe_wh(path):
 # ---------------- Buoc 1: Tai video ----------------
 def download(url, workdir):
     log("Buoc 1: Tai video...")
+    url = url.strip().lstrip("﻿").strip()  # bo BOM + khoang trang (file links.txt co the co BOM)
     p = Path(url)
     if p.exists() and p.is_file():
         log(f"  Dung file local: {p}")
@@ -175,6 +186,7 @@ def download(url, workdir):
 
 def get_channel_videos(channel_url, limit):
     """Lay <limit> URL video moi nhat tu 1 kenh/playlist."""
+    channel_url = channel_url.strip().lstrip("﻿").strip()
     log(f"Liet ke {limit} video moi nhat tu kenh...")
     res = run([sys.executable, "-m", "yt_dlp", "--flat-playlist",
                "-I", f"1:{limit}", "--print", "%(url)s", channel_url])
@@ -450,6 +462,82 @@ def mix_audio(dub_wav, music_wav, music_vol, out_path):
     return out_path
 
 
+# ---------------- SEO: title + hashtag + mo ta ----------------
+_VN_STOP = set("""va la cua cho mot cac nhung den tu voi trong khi nay do la rang thi
+ma ban toi minh chung ta no co khong duoc se da dang rat nhu nen ra vao len xuong
+ai gi nao sao vi boi tai nhe a o u e i y hay hoac neu thi la mot hai ba""".split())
+
+
+def _heuristic_seo(text_vi):
+    """Sinh title/hashtag/mo ta don gian tu noi dung (mien phi, khong can AI)."""
+    import re
+    from collections import Counter
+    words = re.findall(r"[0-9A-Za-zÀ-ỹà-ỹ]+", text_vi.lower())
+    freq = Counter(w for w in words if len(w) >= 4 and w not in _VN_STOP)
+    keys = [w for w, _ in freq.most_common(6)]
+    first = (text_vi.strip().split(".")[0] or text_vi.strip())[:70]
+    tags = ["#xuhuong", "#reels", "#fyp", "#viral", "#phimhay"] + ["#" + k.replace(" ", "") for k in keys[:5]]
+    return {
+        "title": first.strip().capitalize() or "Video moi",
+        "hook": first.strip()[:40] or "Xem den cuoi nhe!",
+        "description": (text_vi.strip()[:160] + "...") if len(text_vi) > 160 else text_vi.strip(),
+        "hashtags": " ".join(dict.fromkeys(tags)),
+    }
+
+
+def _gemini_seo(text_vi, key, model):
+    """Goi Gemini de sinh title/hook/mo ta/hashtag hap dan (tieng Viet)."""
+    # pyrefly: ignore [missing-import]
+    from google import genai
+    client = genai.Client(api_key=key)
+    prompt = (
+        "Bạn là chuyên gia content TikTok/Reels tiếng Việt. Dựa vào nội dung video sau, "
+        "hãy tạo gói SEO để video nhiều view. Trả về DUY NHẤT JSON với các khóa: "
+        "title (tiêu đề giật tít <=80 ký tự), hook (1 câu mở đầu 3 giây đầu, <=40 ký tự, gây tò mò), "
+        "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt cách nhau bởi dấu cách). "
+        "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
+    )
+    resp = client.models.generate_content(model=model, contents=prompt)
+    raw = (resp.text or "").strip()
+    # cat phan JSON
+    a, b = raw.find("{"), raw.rfind("}")
+    data = json.loads(raw[a:b + 1])
+    return {
+        "title": str(data.get("title", "")).strip(),
+        "hook": str(data.get("hook", "")).strip(),
+        "description": str(data.get("description", "")).strip(),
+        "hashtags": str(data.get("hashtags", "")).strip(),
+    }
+
+
+def generate_seo(segments, name, opts):
+    log("  Tao goi SEO (title + hashtag + mo ta)...")
+    text_vi = " ".join(s.get("vi", "") for s in segments).strip()
+    data = None
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if opts.seo_ai and key:
+        model = opts.gemini_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        try:
+            data = _gemini_seo(text_vi, key, model)
+            log(f"    Da dung Gemini ({model}).")
+        except Exception as e:
+            log(f"    Gemini loi ({e}) -> dung ban mien phi.")
+    if not data:
+        if opts.seo_ai and not key:
+            log("    Chua co GEMINI_API_KEY -> dung ban mien phi (heuristic).")
+        data = _heuristic_seo(text_vi)
+
+    out = OUTPUT / f"{name}.txt"
+    out.write_text(
+        f"TIÊU ĐỀ:\n{data['title']}\n\n"
+        f"HOOK (3s đầu):\n{data['hook']}\n\n"
+        f"MÔ TẢ:\n{data['description']}\n\n"
+        f"HASHTAG:\n{data['hashtags']}\n",
+        encoding="utf-8")
+    log(f"    Da luu: {out}")
+    return data
+
+
 # ---------------- Buoc 8: Ghep ----------------
 def build_video_filter(video, srt_name, opts):
     """Tao chuoi filter video. Thu tu quan trong: bien doi hinh TRUOC, phu de SAU
@@ -492,24 +580,76 @@ def build_video_filter(video, srt_name, opts):
     return ",".join(parts)
 
 
-def final_speed_pass(in_path, out_path, speed):
-    """Doi toc do toan bo video+audio (sau khi da burn phu de) -> giu dong bo."""
-    log(f"  Doi toc do x{speed} (chong trung lap)...")
-    run([FFMPEG, "-y", "-i", str(in_path),
-         "-vf", f"setpts=PTS/{speed:.4f}",
-         "-af", f"atempo={speed:.4f}",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-         "-c:a", "aac", "-b:a", "160k", str(out_path)])
+def _find_font():
+    """Tim 1 font he thong ho tro tieng Viet."""
+    for f in ("arialbd.ttf", "arial.ttf", "segoeui.ttf", "tahoma.ttf"):
+        p = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / f
+        if p.exists():
+            return p
+    return None
 
 
-def mux(video, audio_wav, srt_path, out_path, opts):
+def post_process(in_path, out_path, opts, trim_start):
+    """Pass cuoi: cat khoang lang dau + hook 3s + CTA cuoi + doi toc do.
+    Tat ca trong 1 lan encode de giu dong bo va do net."""
+    workdir = Path(in_path).parent
+    base_dur = ffprobe_duration(in_path)
+    dur2 = max(0.1, base_dur - trim_start)
+    _, H = ffprobe_wh(in_path)
+    H = H or 1280
+
+    vparts, need = [], []
+    if opts.hook or opts.cta:
+        font = _find_font()
+        if font:
+            import shutil
+            shutil.copy(str(font), str(workdir / "font.ttf"))
+        # nen mo cho de doc, vien mong; chu trang
+        common = ("fontfile=font.ttf:fontcolor=white:borderw=3:bordercolor=black:"
+                  "box=1:boxcolor=black@0.45:boxborderw=18:x=(w-text_w)/2")
+        if opts.hook:
+            (workdir / "hook.txt").write_text(opts.hook, encoding="utf-8")
+            fs = int(H * 0.05)   # ~64px tren video cao 1280; vua khung, it tran le
+            vparts.append(f"drawtext={common}:textfile=hook.txt:fontsize={fs}:y=h*0.10:"
+                          f"enable='between(t,0,{opts.hook_secs:.2f})'")
+            need.append("hook")
+        if opts.cta:
+            (workdir / "cta.txt").write_text(opts.cta, encoding="utf-8")
+            fs = int(H * 0.045)
+            # dat o giua man hinh de KHONG de len phu de o day
+            vparts.append(f"drawtext={common}:textfile=cta.txt:fontsize={fs}:y=h*0.42:"
+                          f"enable='between(t,{dur2-opts.cta_secs:.2f},{dur2:.2f})'")
+            need.append("cta")
+    need_speed = abs(opts.speed - 1.0) > 0.001
+    if need_speed:
+        vparts.append(f"setpts=PTS/{opts.speed:.4f}")
+
+    log("  Hau ky: " + ", ".join(
+        [x for x in (["cat lang dau" if trim_start > 0.01 else ""] + need +
+                     (["speed"] if need_speed else [])) if x]))
+
+    cmd = [FFMPEG, "-y"]
+    if trim_start > 0.01:
+        cmd += ["-ss", f"{trim_start:.3f}"]
+    cmd += ["-i", str(in_path)]
+    if vparts:
+        cmd += ["-vf", ",".join(vparts)]
+    if need_speed:
+        cmd += ["-af", f"atempo={opts.speed:.4f}"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "160k", str(out_path)]
+    run(cmd, cwd=str(workdir))
+
+
+def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     log("Buoc 8: Ghep video + giong moi + toi uu nen tang...")
     workdir = Path(srt_path).parent
     vf = build_video_filter(video, Path(srt_path).name, opts)
 
-    # Neu can doi toc do -> render ra file tam roi chay pass speed cuoi
-    need_speed = abs(opts.speed - 1.0) > 0.001
-    target = (workdir / "premux.mp4") if need_speed else out_path
+    # Co can hau ky (cat lang/hook/cta/speed) khong?
+    need_post = (trim_start > 0.01 or opts.hook or opts.cta
+                 or abs(opts.speed - 1.0) > 0.001)
+    target = (workdir / "base.mp4") if need_post else out_path
 
     cmd = [FFMPEG, "-y", "-i", str(video), "-i", str(audio_wav)]
     if vf:
@@ -530,8 +670,8 @@ def mux(video, audio_wav, srt_path, out_path, opts):
     cmd += ["-shortest", str(target)]
     run(cmd, cwd=str(workdir))
 
-    if need_speed:
-        final_speed_pass(target, out_path, opts.speed)
+    if need_post:
+        post_process(target, out_path, opts, trim_start)
 
 
 # ---------------- Pipeline cho 1 video ----------------
@@ -556,6 +696,12 @@ def process_one(url, name, opts: Options):
     (workdir / "transcript.json").write_text(
         json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # SEO + auto hook (truoc khi render de co the chen hook)
+    if opts.seo or (opts.auto_hook and not opts.hook):
+        seo_data = generate_seo(segments, name, opts)
+        if opts.auto_hook and not opts.hook:
+            opts.hook = seo_data.get("hook", "")
+
     dub = build_dub_track(segments, opts.voice, workdir, opts.rate, opts.pitch)
 
     final_audio = dub
@@ -566,8 +712,13 @@ def process_one(url, name, opts: Options):
         except Exception as e:
             log(f"  Tach nhac nen that bai ({e}) -> dung giong Viet khong nhac nen.")
 
+    # Cat khoang lang dau: bo phan truoc cau thoai dau tien
+    trim_start = 0.0
+    if opts.trim_silence and segments:
+        trim_start = max(0.0, segments[0]["start"] - 0.3)
+
     out_path = OUTPUT / f"{name}.mp4"
-    mux(video, final_audio, srt_path, out_path, opts)
+    mux(video, final_audio, srt_path, out_path, opts, trim_start)
     log(f"XONG! Video tai: {out_path}")
     return out_path
 
@@ -584,6 +735,15 @@ def main():
     ap.add_argument("--auto-gender", action="store_true",
                     help="Tu nhan giong nam/nu va long tieng tuong ung")
     ap.add_argument("--sub-size", type=int, default=12, help="Co chu phu de (mac dinh 12)")
+    # --- Tang tuong tac / SEO ---
+    ap.add_argument("--trim-silence", action="store_true", help="Cat khoang lang dau video")
+    ap.add_argument("--hook", default="", help="Chu hook chen 3s dau")
+    ap.add_argument("--auto-hook", action="store_true", help="Tu sinh hook tu noi dung")
+    ap.add_argument("--cta", default="", help="Chu keu goi cuoi video")
+    ap.add_argument("--seo", action="store_true", help="Xuat file title+hashtag+mo ta")
+    ap.add_argument("--no-seo-ai", action="store_true",
+                    help="Khong dung Gemini, chi dung ban mien phi")
+    ap.add_argument("--gemini-model", default="", help="Model Gemini (mac dinh gemini-2.5-flash)")
     ap.add_argument("--aspect", default="", choices=["", "9:16", "16:9", "1:1"],
                     help="Ty le khung hinh")
     ap.add_argument("--quality", type=int, default=0,
@@ -615,6 +775,8 @@ def main():
         model=args.model, lang=args.lang, voice=args.voice,
         rate=args.rate, pitch=args.pitch,
         auto_gender=args.auto_gender, sub_size=args.sub_size,
+        trim_silence=args.trim_silence, hook=args.hook, auto_hook=args.auto_hook,
+        cta=args.cta, seo=args.seo, seo_ai=not args.no_seo_ai, gemini_model=args.gemini_model,
         sub=not args.no_sub, keep_music=args.keep_music, music_vol=args.music_vol,
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,

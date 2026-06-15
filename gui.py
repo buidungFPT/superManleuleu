@@ -6,6 +6,7 @@ Chay:  .\.venv\Scripts\python.exe gui.py
 Roi mo trinh duyet tai dia chi hien ra (mac dinh http://127.0.0.1:7860).
 """
 
+import asyncio
 import io
 import traceback
 from contextlib import redirect_stdout, redirect_stderr
@@ -13,7 +14,7 @@ from contextlib import redirect_stdout, redirect_stderr
 # pyrefly: ignore [missing-import]
 import gradio as gr
 
-from remake import (Options, process_one, get_channel_videos,
+from remake import (Options, process_one, get_channel_videos, _synth, WORK, OUTPUT,
                     apply_unique_preset, resolve_scale, DEFAULT_VOICE, MALE_VOICE)
 
 VOICES = [
@@ -31,9 +32,22 @@ QUALITIES = [
 ]
 
 
+def _preview_voice(voice, rate_pct, pitch_hz):
+    """Tao 1 mau giong ngan de nghe thu (ap ca toc do + cao do dang chon)."""
+    WORK.mkdir(exist_ok=True)
+    out = WORK / "_preview.mp3"
+    text = "Xin chào, đây là giọng đọc thử nghiệm cho video của bạn."
+    try:
+        asyncio.run(_synth(text, voice, out, f"{int(rate_pct):+d}%", f"{int(pitch_hz):+d}Hz"))
+        return str(out)
+    except Exception:
+        return None
+
+
 def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
          keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
-         grade, mirror, speed, normalize):
+         grade, mirror, speed, normalize,
+         trim_silence, hook, auto_hook, cta, seo, seo_ai, gemini_model):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -44,34 +58,56 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         music_vol=float(music_vol), crop=float(crop), delogo=delogo.strip(),
         scale=scale, fps=int(fps), grade=grade, mirror=mirror,
         speed=float(speed), normalize_audio=normalize,
+        trim_silence=trim_silence, hook=hook.strip(), auto_hook=auto_hook,
+        cta=cta.strip(), seo=seo, seo_ai=seo_ai, gemini_model=gemini_model.strip(),
     )
     if unique:
         apply_unique_preset(opts)
+    # Tach nhieu link (moi dong 1 link)
+    links = [ln.strip() for ln in url.splitlines() if ln.strip()]
+
     buf = io.StringIO()
     last_video = None
     all_files = []
+    seo_text = ""
+
+    def _do(u, nm):
+        nonlocal last_video, seo_text
+        out = process_one(u, nm, opts)
+        if out:
+            last_video = str(out)
+            all_files.append(str(out))
+            txt = OUTPUT / f"{nm}.txt"
+            if txt.exists():
+                seo_text = txt.read_text(encoding="utf-8")
+
     try:
         with redirect_stdout(buf), redirect_stderr(buf):
-            if int(batch) > 0:
-                urls = get_channel_videos(url, int(batch))
+            if len(links) > 1:
+                # Nhieu link -> chay tung video mot
+                for idx, u in enumerate(links, 1):
+                    print(f"\n===== VIDEO {idx}/{len(links)} =====")
+                    try:
+                        _do(u, f"{name}_{idx}")
+                    except Exception as e:
+                        print(f"  Loi video {idx}: {e}")
+            elif int(batch) > 0:
+                # 1 link kenh -> N video moi nhat
+                urls = get_channel_videos(links[0], int(batch))
                 for idx, u in enumerate(urls, 1):
                     print(f"\n===== VIDEO {idx}/{len(urls)} =====")
                     try:
-                        out = process_one(u, f"{name}_{idx}", opts)
-                        if out:
-                            last_video = str(out)
-                            all_files.append(str(out))
+                        _do(u, f"{name}_{idx}")
                     except Exception as e:
                         print(f"  Loi video {idx}: {e}")
+            elif links:
+                _do(links[0], name)
             else:
-                out = process_one(url, name, opts)
-                if out:
-                    last_video = str(out)
-                    all_files.append(str(out))
+                print("Chua nhap link nao.")
     except Exception:
         buf.write("\n" + traceback.format_exc())
-    # (video xem truoc, danh sach file de tai, nhat ky)
-    return last_video, all_files, buf.getvalue()
+    # (video xem truoc, danh sach file tai, goi SEO, nhat ky)
+    return last_video, all_files, seo_text, buf.getvalue()
 
 
 with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
@@ -79,7 +115,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
 
     with gr.Row():
         with gr.Column(scale=1):
-            url = gr.Textbox(label="Link video / file / link kênh", placeholder="https://www.bilibili.com/video/BVxxxx")
+            url = gr.Textbox(label="Link video / file / link kênh (DÁN NHIỀU LINK — mỗi dòng 1 link)",
+                             placeholder="https://www.bilibili.com/video/BV...\nhttps://www.douyin.com/video/...\n(mỗi dòng 1 link để chạy lần lượt)",
+                             lines=3)
             name = gr.Textbox(label="Tên file kết quả", value="video1")
             with gr.Row():
                 model = gr.Dropdown(["tiny", "base", "small", "medium"], value="medium", label="Độ chính xác (Whisper)")
@@ -87,6 +125,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
             with gr.Row():
                 rate_pct = gr.Slider(-50, 50, value=0, step=5, label="Tốc độ giọng đọc (%)")
                 pitch_hz = gr.Slider(-50, 50, value=0, step=5, label="Cao độ giọng (Hz: âm = trầm, dương = bổng)")
+            with gr.Row():
+                preview_btn = gr.Button("🔊 Nghe thử giọng")
+                preview_audio = gr.Audio(label="Mẫu giọng", interactive=False)
             auto_gender = gr.Checkbox(value=False, label="Tự nhận giọng nam/nữ → lồng tiếng tương ứng (theo cao độ)")
             with gr.Row():
                 sub = gr.Checkbox(value=True, label="Burn phụ đề Việt")
@@ -115,19 +156,35 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     mirror = gr.Checkbox(value=False, label="Lật ngang (đổi fingerprint mạnh; coi chừng chữ bị ngược)")
                 normalize = gr.Checkbox(value=True, label="Chuẩn hóa âm lượng (loudnorm)")
 
+            with gr.Accordion("🚀 Tăng tương tác / SEO", open=True):
+                trim_silence = gr.Checkbox(value=False, label="Cắt khoảng lặng đầu (vào thẳng nội dung)")
+                with gr.Row():
+                    hook = gr.Textbox(label="Hook 3s đầu (chữ to giật tít, để trống nếu không)", value="")
+                    auto_hook = gr.Checkbox(value=False, label="Tự sinh hook từ nội dung")
+                cta = gr.Textbox(label="CTA cuối video (vd: Theo dõi xem phần 2 — để trống nếu không)", value="")
+                with gr.Row():
+                    seo = gr.Checkbox(value=False, label="Xuất gói SEO (title + hashtag + mô tả)")
+                    seo_ai = gr.Checkbox(value=True, label="Dùng AI Gemini (cần đặt biến môi trường GEMINI_API_KEY)")
+                gemini_model = gr.Textbox(label="Model Gemini (để trống = gemini-2.5-flash)", value="")
+                gr.Markdown("*Chưa có GEMINI_API_KEY thì tự dùng bản miễn phí (bản nháp). Lấy key tại aistudio.google.com.*")
+
             run_btn = gr.Button("▶ Chạy", variant="primary")
         with gr.Column(scale=1):
             out_video = gr.Video(label="Xem trước kết quả", interactive=False)
             out_files = gr.Files(label="⬇️ Tải video xuống (bấm vào để lưu về máy)")
             gr.Markdown("*File cũng được lưu sẵn trong thư mục `output\\` của tool.*")
-            out_log = gr.Textbox(label="Nhật ký", lines=16, max_lines=16)
+            out_seo = gr.Textbox(label="📋 Gói SEO (copy khi đăng)", lines=8, max_lines=12)
+            out_log = gr.Textbox(label="Nhật ký", lines=12, max_lines=12)
+
+    preview_btn.click(_preview_voice, inputs=[voice, rate_pct, pitch_hz], outputs=[preview_audio])
 
     run_btn.click(
         _run,
         inputs=[url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                 keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
-                grade, mirror, speed, normalize],
-        outputs=[out_video, out_files, out_log],
+                grade, mirror, speed, normalize,
+                trim_silence, hook, auto_hook, cta, seo, seo_ai, gemini_model],
+        outputs=[out_video, out_files, out_seo, out_log],
     )
 
 if __name__ == "__main__":

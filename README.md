@@ -39,6 +39,18 @@ python3.12 -m venv .venv
 ```
 > Lưu ý: vài chỗ trong code viết riêng cho Windows (tự tìm ffmpeg của WinGet, nạp DLL CUDA, file `.bat`). Trên Mac/Linux nếu ffmpeg đã nằm trong PATH thì chạy được; phần CUDA tự bỏ qua (chạy CPU). Cần bản tối ưu riêng cho Mac/Linux thì liên hệ.
 
+## Chạy nhiều video qua đêm (CLI — an toàn nhất)
+
+GUI có thể bị hủy job nếu đóng tab/mất kết nối. Để chạy hàng loạt không trông coi, dùng file `chay_qua_dem.bat`:
+
+1. Mở `links.txt`, **dán link vào — mỗi dòng 1 link** (hỗ trợ cả link video lẻ lẫn file có sẵn trên máy). Dòng bắt đầu bằng `;` là ghi chú.
+2. (Tùy chọn) Mở `chay_qua_dem.bat`, sửa dòng `set OPTS=...` để chọn tùy chọn áp cho mọi video (mặc định `--unique --auto-hook --trim-silence --seo`).
+3. **Double-click `chay_qua_dem.bat`**.
+
+File tự: tắt chế độ ngủ của máy → chạy lần lượt từng video → lưu vào `output\video_1.mp4, video_2.mp4...` → ghi nhật ký vào `log_qua_dem.txt`. Mỗi video xong là lưu ngay (lỡ có lỗi giữa chừng vẫn giữ được cái đã xong).
+
+> Để dùng AI Gemini cho SEO khi chạy qua đêm: đặt biến môi trường **hệ thống** `GEMINI_API_KEY` (Settings → Environment Variables) để nó tồn tại sau khi đăng xuất.
+
 ## 2 cách dùng
 
 ### A. Giao diện web (dễ nhất)
@@ -77,6 +89,13 @@ Kết quả: `output\<name>.mp4`. Phụ đề + transcript JSON (sửa tay đư�
 | `--quality` | `0` | Độ nét (cạnh ngắn px): `720`, `1080`, `1440` (2K), `2160` (4K). |
 | `--auto-gender` | tắt | Tự nhận giọng nam/nữ (theo cao độ) → lồng tiếng nam/nữ tương ứng. |
 | `--sub-size` | `12` | Cỡ chữ phụ đề (nhỏ ~10-12, lớn ~18+). |
+| `--trim-silence` | tắt | Cắt khoảng lặng đầu video → vào thẳng nội dung. |
+| `--hook "..."` | (rỗng) | Chèn chữ hook to ở 3 giây đầu. |
+| `--auto-hook` | tắt | Tự sinh câu hook từ nội dung (nếu không nhập `--hook`). |
+| `--cta "..."` | (rỗng) | Chèn chữ kêu gọi ở cuối video (vd "Theo dõi xem phần 2"). |
+| `--seo` | tắt | Xuất file `output\<name>.txt` gồm title + hook + mô tả + hashtag. |
+| `--no-seo-ai` | (AI bật sẵn) | Không dùng Gemini, chỉ dùng bản miễn phí. |
+| `--gemini-model` | `gemini-2.5-flash` | Model Gemini muốn dùng. |
 | `--no-sub` | tắt | Không burn phụ đề. |
 | `--keep-music` | tắt | Giữ nhạc nền gốc (tách giọng bằng Demucs). Chậm hơn. |
 | `--music-vol` | `0.55` | Âm lượng nhạc nền khi trộn (0–1). |
@@ -122,7 +141,22 @@ Dùng cờ `--unique` (hoặc bật "gói TỐI ƯU" trong giao diện web). Nó
 
 **Tự nhận giọng nam/nữ chính xác không?** Tool ước lượng cao độ (thuật toán YIN) từng đoạn: trầm → nam, cao → nữ. Chính xác tốt khi giọng rõ ràng. Có **nhạc nền lớn / giọng chồng nhau** thì có thể đoán sai — khi đó nên bật cả `--keep-music` (tách giọng) hoặc tắt auto-gender và chọn 1 giọng cố định.
 
-**Chi phí?** Miễn phí: Whisper (local), Google Translate, edge-tts, Demucs, ffmpeg.
+**Chi phí?** Miễn phí: Whisper (local), Google Translate, edge-tts, Demucs, ffmpeg. Riêng SEO bằng AI Gemini cần API key (có gói free tại aistudio.google.com); không có key thì tool tự dùng bản miễn phí.
+
+## Tăng tương tác / SEO
+
+- **Hook 3 giây đầu:** chèn chữ to giật tít ở đầu video để giữ chân người xem. Nhập tay (`--hook`) hoặc để tool tự sinh (`--auto-hook`).
+- **CTA cuối:** chèn lời kêu gọi ở cuối (`--cta "Theo dõi xem phần 2"`).
+- **Cắt khoảng lặng đầu** (`--trim-silence`): bỏ vài giây im đầu → vào thẳng nội dung (tăng giữ chân).
+- **Gói SEO** (`--seo`): xuất file `.txt` gồm tiêu đề + hook + mô tả + hashtag để copy khi đăng.
+
+### Bật AI Gemini cho title/hashtag hay hơn
+Lấy API key miễn phí tại https://aistudio.google.com → đặt biến môi trường rồi chạy:
+```powershell
+$env:GEMINI_API_KEY = "AIza...your_key..."
+.\.venv\Scripts\python.exe remake.py "<link>" --seo --auto-hook --name v1
+```
+Không đặt key → tool tự dùng bản miễn phí (rút keyword, chất lượng bản nháp).
 
 ## Lưu ý quan trọng
 - **Chọn nguồn vẫn là việc của bạn** — tool không tự biết video nào hay/đáng làm.

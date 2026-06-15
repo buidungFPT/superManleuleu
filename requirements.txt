@@ -11,3 +11,5 @@ soundfile
 torch
 # Giao dien web
 gradio
+# SEO bang AI (tuy chon - can GEMINI_API_KEY)
+google-genai

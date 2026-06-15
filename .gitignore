@@ -23,6 +23,10 @@ output/
 *.pt
 *.bin
 
+# Nhat ky chay qua dem
+log_qua_dem.txt
+log*.txt
+
 # He dieu hanh / IDE
 .DS_Store
 Thumbs.db
