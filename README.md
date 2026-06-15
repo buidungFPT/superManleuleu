@@ -2,10 +2,42 @@
 
 Tự động: tải video (douyin/bilibili/youtube...) → nhận dạng tiếng Trung → dịch sang Việt → **lồng tiếng Việt** → (tùy chọn) giữ nhạc nền gốc → xóa watermark → burn phụ đề Việt → xuất video mới. Hỗ trợ **batch theo cả kênh** và có **giao diện web**.
 
-## Yêu cầu (đã cài sẵn trên máy này)
-- Python 3.12, ffmpeg
-- GPU NVIDIA (tùy chọn) — GTX 1650, Whisper chạy CUDA.
-- Các package trong `requirements.txt` (đã cài trong `.venv`).
+## Yêu cầu kỹ thuật
+- **Python 3.12** và **ffmpeg** (bắt buộc).
+- **GPU NVIDIA** (tùy chọn) — có thì Whisper chạy nhanh trên CUDA; không có vẫn chạy trên CPU (chậm hơn).
+- **Internet** (bắt buộc) — bước tải video, dịch, lồng tiếng đều cần mạng.
+- RAM ~8GB trở lên (nếu dùng giữ nhạc nền/Demucs), dung lượng trống ~3-5GB.
+
+## Cài đặt & chạy lần đầu (máy mới)
+
+> ⚠️ KHÔNG copy thư mục `.venv` từ máy khác sang — nó gắn với từng máy. Hãy dựng lại theo các bước dưới.
+
+Cần mang sang máy mới: các file code (`remake.py`, `gui.py`, `requirements.txt`, `*.bat`, `README.md`). Không cần `.venv`, `work`, `output`.
+
+### Windows
+```powershell
+# 1) Cài Python 3.12 + ffmpeg (bỏ qua nếu đã có)
+winget install Python.Python.3.12
+winget install Gyan.FFmpeg
+
+# 2) Trong thư mục dự án: tạo môi trường ảo + cài thư viện
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 3) Chạy
+.\.venv\Scripts\python.exe gui.py     # giao diện web
+```
+Lần sau chỉ cần double-click `gui.bat` (web) hoặc `run.bat` (dòng lệnh).
+
+### macOS / Linux
+```bash
+# Cài Python 3.12 + ffmpeg bằng trình quản lý gói (brew/apt), rồi:
+python3.12 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python gui.py
+```
+> Lưu ý: vài chỗ trong code viết riêng cho Windows (tự tìm ffmpeg của WinGet, nạp DLL CUDA, file `.bat`). Trên Mac/Linux nếu ffmpeg đã nằm trong PATH thì chạy được; phần CUDA tự bỏ qua (chạy CPU). Cần bản tối ưu riêng cho Mac/Linux thì liên hệ.
 
 ## 2 cách dùng
 
@@ -43,6 +75,8 @@ Kết quả: `output\<name>.mp4`. Phụ đề + transcript JSON (sửa tay đư�
 | `--pitch` | `+0Hz` | Cao độ giọng, vd `+20Hz` (bổng), `-30Hz` (trầm). |
 | `--aspect` | (rỗng) | Tỉ lệ khung: `9:16` (dọc), `16:9` (ngang), `1:1` (vuông). |
 | `--quality` | `0` | Độ nét (cạnh ngắn px): `720`, `1080`, `1440` (2K), `2160` (4K). |
+| `--auto-gender` | tắt | Tự nhận giọng nam/nữ (theo cao độ) → lồng tiếng nam/nữ tương ứng. |
+| `--sub-size` | `12` | Cỡ chữ phụ đề (nhỏ ~10-12, lớn ~18+). |
 | `--no-sub` | tắt | Không burn phụ đề. |
 | `--keep-music` | tắt | Giữ nhạc nền gốc (tách giọng bằng Demucs). Chậm hơn. |
 | `--music-vol` | `0.55` | Âm lượng nhạc nền khi trộn (0–1). |
@@ -85,6 +119,8 @@ Dùng cờ `--unique` (hoặc bật "gói TỐI ƯU" trong giao diện web). Nó
 **Giới hạn độ dài video?** Không có giới hạn cứng. Whisper xử lý theo đoạn nên không tràn VRAM. Điểm nghẽn là Demucs (giữ nhạc nền) khi video dài — "vùng ngọt" < ~10 phút. Douyin/reels vài chục giây thì thoải mái.
 
 **Xóa watermark thế nào?** 2 cách: `--crop` (cắt viền — hiệu quả với watermark/ID ở rìa, dễ dùng) và `--delogo x:y:w:h` (làm mờ 1 ô cố định — hợp logo đứng yên). Watermark **nhảy vị trí** (douyin) thì 2 cách trên không xóa sạch được; cần công cụ AI inpaint nặng hơn (lama-cleaner) — chưa tích hợp.
+
+**Tự nhận giọng nam/nữ chính xác không?** Tool ước lượng cao độ (thuật toán YIN) từng đoạn: trầm → nam, cao → nữ. Chính xác tốt khi giọng rõ ràng. Có **nhạc nền lớn / giọng chồng nhau** thì có thể đoán sai — khi đó nên bật cả `--keep-music` (tách giọng) hoặc tắt auto-gender và chọn 1 giọng cố định.
 
 **Chi phí?** Miễn phí: Whisper (local), Google Translate, edge-tts, Demucs, ffmpeg.
 

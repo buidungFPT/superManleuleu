@@ -67,7 +67,11 @@ class Options:
     voice: str = DEFAULT_VOICE
     rate: str = "+0%"             # toc do giong doc, vd "+10%", "-15%"
     pitch: str = "+0Hz"          # cao do giong doc, vd "+20Hz", "-30Hz"
+    auto_gender: bool = False     # tu nhan giong nam/nu -> long tieng tuong ung
+    voice_male: str = MALE_VOICE
+    voice_female: str = DEFAULT_VOICE
     sub: bool = True              # burn phu de
+    sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
     keep_music: bool = False      # giu nhac nen goc (Demucs)
     music_vol: float = 0.55       # am luong nhac nen khi tron
     crop: float = 0.0             # ty le crop moi canh (0.06 = cat 6% vien) de xoa watermark vien
@@ -228,6 +232,72 @@ def transcribe(wav, model_size, lang):
     return out
 
 
+# ---------------- Nhan dien gioi tinh qua cao do (F0) ----------------
+def _estimate_f0(x, sr, fmin=70, fmax=300, thresh=0.15):
+    """Uoc luong cao do (F0) 1 khung bang thuat toan YIN (chong loi octave)."""
+    # pyrefly: ignore [missing-import]
+    import numpy as np
+    x = x.astype(np.float64)
+    x = x - x.mean()
+    W = x.size
+    if W < int(sr * 0.03) or np.max(np.abs(x)) < 1e-4:
+        return 0.0
+    tau_min = max(1, int(sr / fmax))
+    tau_max = min(int(sr / fmin), W // 2)
+    if tau_max <= tau_min:
+        return 0.0
+    # 1. Ham hieu (difference function)
+    d = np.zeros(tau_max + 1)
+    for tau in range(1, tau_max + 1):
+        diff = x[: W - tau] - x[tau:W]
+        d[tau] = np.dot(diff, diff)
+    # 2. Chuan hoa trung binh tich luy (CMNDF)
+    run = np.cumsum(d[1:])
+    dp = np.ones(tau_max + 1)
+    taus = np.arange(1, tau_max + 1)
+    dp[1:] = d[1:] * taus / np.where(run == 0, 1e-9, run)
+    # 3. Nguong tuyet doi: lay tau dau tien (lag nho) duoi nguong va la day cuc bo
+    cand = 0
+    for tau in range(tau_min, tau_max):
+        if dp[tau] < thresh and dp[tau] <= dp[tau + 1]:
+            cand = tau
+            break
+    if cand == 0:
+        cand = int(np.argmin(dp[tau_min:tau_max + 1])) + tau_min
+        if dp[cand] > 0.5:   # khong du tuan hoan -> khong phai giong noi
+            return 0.0
+    return sr / cand
+
+
+def detect_genders(wav16k, segments, opts):
+    """Gan opts.voice_male/female cho tung doan dua tren cao do trung vi."""
+    log("  Nhan dien giong nam/nu theo cao do...")
+    # pyrefly: ignore [missing-import]
+    import numpy as np, soundfile as sf
+    audio, sr = sf.read(str(wav16k), dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    frame = int(sr * 0.04)  # khung 40ms
+    for s in segments:
+        a, b = int(s["start"] * sr), int(s["end"] * sr)
+        clip = audio[max(0, a):min(len(audio), b)]
+        f0s = []
+        for i in range(0, max(0, len(clip) - frame), frame):
+            f = _estimate_f0(clip[i:i + frame], sr)
+            if f > 0:
+                f0s.append(f)
+        if f0s:
+            med = float(np.median(f0s))
+            # nguong ~190Hz: duoi = nam, tren = nu (hop ca giong that lan TTS)
+            s["gender"] = "male" if med < 190 else "female"
+            s["voice"] = opts.voice_male if med < 190 else opts.voice_female
+        else:
+            s["gender"] = "?"
+            s["voice"] = opts.voice
+        print(f"    [{s['start']:6.1f}] {s.get('gender'):>6} -> {s['voice']}", flush=True)
+    return segments
+
+
 # ---------------- Buoc 4: Dich ----------------
 def translate_segments(segments):
     log("Buoc 4: Dich Trung -> Viet...")
@@ -304,8 +374,9 @@ def build_dub_track(segments, voice, workdir, rate="+0%", pitch="+0Hz"):
             concat_items.append(sil)
 
         raw = clips_dir / f"raw_{i}.mp3"
+        seg_voice = s.get("voice") or voice   # giong rieng theo doan (neu auto-gender)
         try:
-            asyncio.run(_synth(s["vi"], voice, raw, rate, pitch))
+            asyncio.run(_synth(s["vi"], seg_voice, raw, rate, pitch))
         except Exception as e:
             log(f"  TTS loi doan {i}: {e}")
             raw = None
@@ -416,7 +487,8 @@ def build_video_filter(video, srt_name, opts):
             log("  --delogo sai dinh dang (can x:y:w:h), bo qua.")
     # 6. Phu de (cuoi cung)
     if opts.sub:
-        parts.append(f"subtitles={srt_name}:force_style='FontName=Arial,FontSize=18,Outline=2,MarginV=40'")
+        fs = max(6, int(opts.sub_size))
+        parts.append(f"subtitles={srt_name}:force_style='FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV=40'")
     return ",".join(parts)
 
 
@@ -475,6 +547,8 @@ def process_one(url, name, opts: Options):
     if not segments:
         log("Khong co thoai nao -> dung.")
         return None
+    if opts.auto_gender:
+        detect_genders(wav, segments, opts)
     segments = translate_segments(segments)
 
     srt_path = workdir / "sub.srt"
@@ -507,6 +581,9 @@ def main():
                     help=f"Giong Viet (mac dinh {DEFAULT_VOICE}; nam: {MALE_VOICE})")
     ap.add_argument("--rate", default="+0%", help="Toc do giong doc, vd +10%%, -15%%")
     ap.add_argument("--pitch", default="+0Hz", help="Cao do giong doc, vd +20Hz, -30Hz")
+    ap.add_argument("--auto-gender", action="store_true",
+                    help="Tu nhan giong nam/nu va long tieng tuong ung")
+    ap.add_argument("--sub-size", type=int, default=12, help="Co chu phu de (mac dinh 12)")
     ap.add_argument("--aspect", default="", choices=["", "9:16", "16:9", "1:1"],
                     help="Ty le khung hinh")
     ap.add_argument("--quality", type=int, default=0,
@@ -537,6 +614,7 @@ def main():
     opts = Options(
         model=args.model, lang=args.lang, voice=args.voice,
         rate=args.rate, pitch=args.pitch,
+        auto_gender=args.auto_gender, sub_size=args.sub_size,
         sub=not args.no_sub, keep_music=args.keep_music, music_vol=args.music_vol,
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,

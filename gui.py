@@ -31,14 +31,16 @@ QUALITIES = [
 ]
 
 
-def _run(url, name, model, voice, rate_pct, pitch_hz, sub, keep_music, music_vol,
-         crop, delogo, batch, unique, aspect, quality, fps, grade, mirror, speed, normalize):
+def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
+         keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
+         grade, mirror, speed, normalize):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
         model=model, voice=voice,
         rate=f"{int(rate_pct):+d}%", pitch=f"{int(pitch_hz):+d}Hz",
-        sub=sub, keep_music=keep_music,
+        auto_gender=auto_gender, sub=sub, sub_size=int(sub_size),
+        keep_music=keep_music,
         music_vol=float(music_vol), crop=float(crop), delogo=delogo.strip(),
         scale=scale, fps=int(fps), grade=grade, mirror=mirror,
         speed=float(speed), normalize_audio=normalize,
@@ -85,9 +87,11 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
             with gr.Row():
                 rate_pct = gr.Slider(-50, 50, value=0, step=5, label="Tốc độ giọng đọc (%)")
                 pitch_hz = gr.Slider(-50, 50, value=0, step=5, label="Cao độ giọng (Hz: âm = trầm, dương = bổng)")
+            auto_gender = gr.Checkbox(value=False, label="Tự nhận giọng nam/nữ → lồng tiếng tương ứng (theo cao độ)")
             with gr.Row():
                 sub = gr.Checkbox(value=True, label="Burn phụ đề Việt")
-                keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn)")
+                sub_size = gr.Slider(8, 28, value=12, step=1, label="Cỡ chữ phụ đề (nhỏ ~ 10-12)")
+            keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn)")
             music_vol = gr.Slider(0.0, 1.0, value=0.55, step=0.05, label="Âm lượng nhạc nền")
             with gr.Row():
                 crop = gr.Slider(0.0, 0.2, value=0.0, step=0.01, label="Cắt viền xóa watermark (0 = tắt)")
@@ -120,8 +124,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
 
     run_btn.click(
         _run,
-        inputs=[url, name, model, voice, rate_pct, pitch_hz, sub, keep_music, music_vol,
-                crop, delogo, batch, unique, aspect, quality, fps, grade, mirror, speed, normalize],
+        inputs=[url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
+                keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
+                grade, mirror, speed, normalize],
         outputs=[out_video, out_files, out_log],
     )
 
