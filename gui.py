@@ -8,16 +8,19 @@ Roi mo trinh duyet tai dia chi hien ra (mac dinh http://127.0.0.1:7860).
 
 import asyncio
 import io
+import os
 import threading
 import time
 import traceback
 from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
 
 # pyrefly: ignore [missing-import]
 import gradio as gr
 
-from remake import (Options, process_one, get_channel_videos, _synth, WORK,
+from remake import (Options, process_one, get_channel_videos, _synth, WORK, OUTPUT,
                     apply_unique_preset, resolve_scale, DEFAULT_VOICE, MALE_VOICE)
+import fb_post
 
 VOICES = [
     ("Nữ - Hoài My (vi-VN-HoaiMyNeural)", DEFAULT_VOICE),
@@ -124,6 +127,50 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
     t.join()
     # (video xem truoc, danh sach file tai, goi SEO, nhat ky)
     yield state["video"], state["files"], state["seo"], buf.getvalue()
+
+
+# ---------------- Dang Facebook Page ----------------
+def _list_videos():
+    """Liet ke video trong output/ (moi nhat truoc) de chon dang."""
+    OUTPUT.mkdir(exist_ok=True)
+    vids = sorted(OUTPUT.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return [str(p) for p in vids]
+
+
+def _refresh_videos():
+    return gr.update(choices=_list_videos())
+
+
+def _load_caption(video_path):
+    """Tu lay caption tu goi SEO (work/<ten>/seo.txt) cua video da chon."""
+    if not video_path:
+        return ""
+    seo = WORK / Path(video_path).stem / "seo.txt"
+    if seo.exists():
+        return seo.read_text(encoding="utf-8")
+    return ""
+
+
+def _check_fb(page_id, token):
+    page_id = (page_id or os.environ.get("FB_PAGE_ID", "")).strip()
+    token = (token or os.environ.get("FB_PAGE_TOKEN", "")).strip()
+    if not page_id or not token:
+        return "⚠️ Chưa nhập Page ID hoặc Token."
+    ok, msg = fb_post.check_token(page_id, token)
+    return ("✅ Kết nối OK — Page: " + msg) if ok else ("❌ Lỗi: " + msg)
+
+
+def _post_fb(video_path, page_id, token, caption, as_reel):
+    if not video_path:
+        return "⚠️ Chưa chọn video để đăng."
+    page_id = (page_id or os.environ.get("FB_PAGE_ID", "")).strip()
+    token = (token or os.environ.get("FB_PAGE_TOKEN", "")).strip()
+    if not page_id or not token:
+        return "⚠️ Thiếu Page ID hoặc Access Token (điền ở ô bên trên)."
+    yield "⏳ Đang tải lên Facebook... (video nặng có thể lâu vài phút)"
+    ok, msg = fb_post.post_to_page(video_path, page_id, token,
+                                   caption.strip(), bool(as_reel))
+    yield ("✅ Đã đăng! Xem: " + msg) if ok else ("❌ Đăng lỗi: " + msg)
 
 
 with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
@@ -243,7 +290,49 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 a_seo = gr.Textbox(label="📋 Caption bán hàng + hashtag (copy khi đăng)", lines=10, max_lines=14)
                 a_log = gr.Textbox(label="Nhật ký", lines=10, max_lines=10)
 
+        # =================== TAB 3: DANG FACEBOOK PAGE ===================
+        with gr.Tab("📤 Đăng FB Page"):
+          gr.Markdown("Chọn video đã tạo → bấm đăng thẳng lên Facebook Page (khỏi tải về). "
+                      "Caption tự lấy từ gói SEO. *Token lấy ở Graph API Explorer — xem hướng dẫn cuối trang.*")
+          with gr.Row():
+            with gr.Column(scale=1):
+                with gr.Row():
+                    p_video = gr.Dropdown(choices=_list_videos(), label="Chọn video trong output/ (mới nhất ở trên)")
+                    p_refresh = gr.Button("🔄 Tải lại danh sách", scale=0)
+                p_caption = gr.Textbox(label="📝 Caption (tự lấy từ SEO — sửa thoải mái)", lines=6)
+                p_reel = gr.Checkbox(value=True, label="📱 Đăng dạng REELS (video dọc 9:16). Tắt = video thường")
+                gr.Markdown("**Kết nối Page** (điền 1 lần; có thể set sẵn qua biến môi trường FB_PAGE_ID / FB_PAGE_TOKEN)")
+                p_page_id = gr.Textbox(label="Page ID", value=os.environ.get("FB_PAGE_ID", ""),
+                                       placeholder="vd: 1234567890")
+                p_token = gr.Textbox(label="Page Access Token", type="password",
+                                     value=os.environ.get("FB_PAGE_TOKEN", ""),
+                                     placeholder="Dán token (ẩn) — không chia sẻ cho ai")
+                with gr.Row():
+                    p_check = gr.Button("🔌 Kiểm tra kết nối")
+                    p_post = gr.Button("📤 Đăng lên Facebook", variant="primary")
+                p_status = gr.Textbox(label="Trạng thái", lines=2, interactive=False)
+            with gr.Column(scale=1):
+                p_preview = gr.Video(label="Xem trước video sẽ đăng", interactive=False, height=420)
+                gr.Markdown(
+                    "### 🔑 Cách lấy Page ID & Token\n"
+                    "1. Vào **developers.facebook.com** → tạo App (loại Business).\n"
+                    "2. Mở **Graph API Explorer**, chọn App + chọn **Page của bạn**.\n"
+                    "3. Cấp quyền: `pages_show_list`, `pages_manage_posts`, `pages_read_engagement`.\n"
+                    "4. Bấm **Generate Access Token** → copy dán vào ô Token.\n"
+                    "5. **Page ID**: ở trang Page → Giới thiệu/About, hoặc gọi `me/accounts` trong Explorer.\n"
+                    "6. Nên đổi sang **token dài hạn (~60 ngày)** để đỡ phải lấy lại.\n\n"
+                    "*⚠️ Đừng đăng dồn dập nhiều video/giờ — FB dễ hạn chế Page.*"
+                )
+
     # ---- Wiring ----
+    # Tab dang FB
+    p_refresh.click(_refresh_videos, outputs=[p_video])
+    p_video.change(_load_caption, inputs=[p_video], outputs=[p_caption])
+    p_video.change(lambda v: v, inputs=[p_video], outputs=[p_preview])
+    p_check.click(_check_fb, inputs=[p_page_id, p_token], outputs=[p_status])
+    p_post.click(_post_fb, inputs=[p_video, p_page_id, p_token, p_caption, p_reel],
+                 outputs=[p_status])
+
     preview_btn.click(_preview_voice, inputs=[voice, rate_pct, pitch_hz], outputs=[preview_audio])
     a_preview_btn.click(_preview_voice, inputs=[a_voice, gr.State(0), gr.State(0)], outputs=[a_preview_audio])
 
