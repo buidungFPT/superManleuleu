@@ -95,6 +95,10 @@ class Options:
     seo_file: bool = False        # ngoai hien thi, con luu thanh file output/<name>.txt
     seo_ai: bool = True           # dung Gemini neu co GEMINI_API_KEY, khong thi heuristic
     gemini_model: str = ""        # mac dinh lay tu env GEMINI_MODEL hoac gemini-2.5-flash
+    seo_style: str = "normal"     # "normal" | "affiliate" (caption chot don ban hang)
+    # --- Affiliate ---
+    brand: str = ""               # ten shop/@handle, hien nho o goc xuyen suot video
+    promo: str = ""               # chu gia/khuyen mai, vd "Chi 99k", "Giam 50%"
 
 
 def apply_unique_preset(opts: "Options"):
@@ -506,19 +510,30 @@ def _heuristic_seo(text_vi):
     }
 
 
-def _gemini_seo(text_vi, key, model):
+def _gemini_seo(text_vi, key, model, style="normal"):
     """Goi Gemini de sinh title/hook/mo ta/hashtag hap dan (tieng Viet)."""
     import time
     # pyrefly: ignore [missing-import]
     from google import genai
     client = genai.Client(api_key=key)
-    prompt = (
-        "Bạn là chuyên gia content TikTok/Reels tiếng Việt. Dựa vào nội dung video sau, "
-        "hãy tạo gói SEO để video nhiều view. Trả về DUY NHẤT JSON với các khóa: "
-        "title (tiêu đề giật tít <=80 ký tự), hook (1 câu mở đầu 3 giây đầu, <=40 ký tự, gây tò mò), "
-        "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt cách nhau bởi dấu cách). "
-        "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
-    )
+    if style == "affiliate":
+        prompt = (
+            "Bạn là chuyên gia bán hàng affiliate TikTok Shop tiếng Việt. Video sau giới thiệu "
+            "một sản phẩm. Hãy viết content CHỐT ĐƠN. Trả về DUY NHẤT JSON: "
+            "title (tiêu đề nêu lợi ích/ưu đãi, giật, <=80 ký tự), "
+            "hook (câu mở đầu 3s gây tò mò về sản phẩm, <=40 ký tự), "
+            "description (nêu lợi ích sản phẩm + tạo cảm giác cần mua ngay + kêu gọi bấm giỏ hàng, 1-2 câu), "
+            "hashtags (8-12 hashtag, BẮT BUỘC gồm #tiktokshop #reviewsanpham #sanpham_hot và thêm theo sản phẩm). "
+            "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
+        )
+    else:
+        prompt = (
+            "Bạn là chuyên gia content TikTok/Reels tiếng Việt. Dựa vào nội dung video sau, "
+            "hãy tạo gói SEO để video nhiều view. Trả về DUY NHẤT JSON với các khóa: "
+            "title (tiêu đề giật tít <=80 ký tự), hook (1 câu mở đầu 3 giây đầu, <=40 ký tự, gây tò mò), "
+            "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt cách nhau bởi dấu cách). "
+            "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
+        )
     # Thu lai vai lan vi Gemini hay bao 503/429 tam thoi
     last = None
     for attempt in range(3):
@@ -534,11 +549,14 @@ def _gemini_seo(text_vi, key, model):
     # cat phan JSON
     a, b = raw.find("{"), raw.rfind("}")
     data = json.loads(raw[a:b + 1])
+    tags = data.get("hashtags", "")
+    if isinstance(tags, list):   # Gemini doi khi tra mang
+        tags = " ".join(str(t) for t in tags)
     return {
         "title": str(data.get("title", "")).strip(),
         "hook": str(data.get("hook", "")).strip(),
         "description": str(data.get("description", "")).strip(),
-        "hashtags": str(data.get("hashtags", "")).strip(),
+        "hashtags": str(tags).strip(),
     }
 
 
@@ -555,8 +573,8 @@ def generate_seo(segments, name, opts):
             return None
         model = opts.gemini_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         try:
-            data = _gemini_seo(text_vi, key, model)
-            log(f"    Da dung Gemini ({model}).")
+            data = _gemini_seo(text_vi, key, model, opts.seo_style)
+            log(f"    Da dung Gemini ({model}, kieu={opts.seo_style}).")
         except Exception as e:
             log(f"    Gemini loi ({e}) -> KHONG xuat goi SEO.")
             return None
@@ -609,18 +627,42 @@ def build_video_filter(video, srt_name, opts):
     if opts.grade:
         parts.append("eq=contrast=1.05:brightness=0.02:saturation=1.08:gamma=1.02")
         parts.append("unsharp=5:5:0.6:5:5:0.0")
-    # 5. Xoa logo co dinh
+    # 5. Xoa logo / che chu Trung (ho tro nhieu o, cach nhau bang ';')
     if opts.delogo:
-        try:
-            x, y, ww, hh = opts.delogo.split(":")
-            parts.append(f"delogo=x={int(x)}:y={int(y)}:w={int(ww)}:h={int(hh)}")
-        except Exception:
-            log("  --delogo sai dinh dang (can x:y:w:h), bo qua.")
+        for box in opts.delogo.split(";"):
+            box = box.strip()
+            if not box:
+                continue
+            try:
+                x, y, ww, hh = box.split(":")
+                parts.append(f"delogo=x={int(x)}:y={int(y)}:w={int(ww)}:h={int(hh)}")
+            except Exception:
+                log(f"  o delogo '{box}' sai dinh dang (can x:y:w:h), bo qua.")
     # 6. Phu de (cuoi cung)
     if opts.sub:
         fs = max(6, int(opts.sub_size))
         parts.append(f"subtitles={srt_name}:force_style='FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV=40'")
     return ",".join(parts)
+
+
+def _safe_draw(s):
+    """Escape ky tu drawtext hieu nham (% kich hoat bien doi -> mat chu)."""
+    return s.replace("\\", "\\\\").replace("%", "\\%")
+
+
+def _wrap(text, width=18):
+    """Chia chu thanh nhieu dong (moi dong <= width ky tu) de khong tran le."""
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 <= width:
+            cur = (cur + " " + w).strip()
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return "\n".join(lines)
 
 
 def _find_font():
@@ -642,7 +684,7 @@ def post_process(in_path, out_path, opts, trim_start):
     H = H or 1280
 
     vparts, need = [], []
-    if opts.hook or opts.cta:
+    if opts.hook or opts.cta or opts.brand or opts.promo:
         font = _find_font()
         if font:
             import shutil
@@ -651,18 +693,33 @@ def post_process(in_path, out_path, opts, trim_start):
         common = ("fontfile=font.ttf:fontcolor=white:borderw=3:bordercolor=black:"
                   "box=1:boxcolor=black@0.45:boxborderw=18:x=(w-text_w)/2")
         if opts.hook:
-            (workdir / "hook.txt").write_text(opts.hook, encoding="utf-8")
+            (workdir / "hook.txt").write_text(_safe_draw(_wrap(opts.hook, 18)), encoding="utf-8")
             fs = int(H * 0.05)   # ~64px tren video cao 1280; vua khung, it tran le
             vparts.append(f"drawtext={common}:textfile=hook.txt:fontsize={fs}:y=h*0.10:"
                           f"enable='between(t,0,{opts.hook_secs:.2f})'")
             need.append("hook")
         if opts.cta:
-            (workdir / "cta.txt").write_text(opts.cta, encoding="utf-8")
+            (workdir / "cta.txt").write_text(_safe_draw(_wrap(opts.cta, 20)), encoding="utf-8")
             fs = int(H * 0.045)
             # dat o giua man hinh de KHONG de len phu de o day
             vparts.append(f"drawtext={common}:textfile=cta.txt:fontsize={fs}:y=h*0.42:"
                           f"enable='between(t,{dur2-opts.cta_secs:.2f},{dur2:.2f})'")
             need.append("cta")
+        if opts.promo:
+            # chu gia/khuyen mai noi bat, hien suot video, o phan tren
+            (workdir / "promo.txt").write_text(_safe_draw(_wrap(opts.promo, 18)), encoding="utf-8")
+            fs = int(H * 0.05)
+            vparts.append(f"drawtext=fontfile=font.ttf:textfile=promo.txt:fontsize={fs}:"
+                          "fontcolor=yellow:borderw=4:bordercolor=black:"
+                          "box=1:boxcolor=red@0.55:boxborderw=14:x=(w-text_w)/2:y=h*0.26")
+            need.append("promo")
+        if opts.brand:
+            # ten shop nho o goc tren trai, hien suot video
+            (workdir / "brand.txt").write_text(_safe_draw(opts.brand), encoding="utf-8")
+            fs = int(H * 0.030)
+            vparts.append(f"drawtext=fontfile=font.ttf:textfile=brand.txt:fontsize={fs}:"
+                          "fontcolor=white@0.9:borderw=2:bordercolor=black:x=20:y=20")
+            need.append("brand")
     need_speed = abs(opts.speed - 1.0) > 0.001
     if need_speed:
         vparts.append(f"setpts=PTS/{opts.speed:.4f}")
@@ -689,8 +746,8 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     workdir = Path(srt_path).parent
     vf = build_video_filter(video, Path(srt_path).name, opts)
 
-    # Co can hau ky (cat lang/hook/cta/speed) khong?
-    need_post = (trim_start > 0.01 or opts.hook or opts.cta
+    # Co can hau ky (cat lang/hook/cta/brand/promo/speed) khong?
+    need_post = (trim_start > 0.01 or opts.hook or opts.cta or opts.brand or opts.promo
                  or abs(opts.speed - 1.0) > 0.001)
     target = (workdir / "base.mp4") if need_post else out_path
 
@@ -790,6 +847,10 @@ def main():
     ap.add_argument("--no-seo-ai", action="store_true",
                     help="Khong dung Gemini, chi dung ban mien phi")
     ap.add_argument("--gemini-model", default="", help="Model Gemini (mac dinh gemini-2.5-flash)")
+    ap.add_argument("--seo-style", default="normal", choices=["normal", "affiliate"],
+                    help="Kieu SEO: normal hoac affiliate (caption chot don)")
+    ap.add_argument("--brand", default="", help="Ten shop/@handle hien o goc video")
+    ap.add_argument("--promo", default="", help="Chu gia/khuyen mai, vd 'Chi 99k'")
     ap.add_argument("--aspect", default="", choices=["", "9:16", "16:9", "1:1"],
                     help="Ty le khung hinh")
     ap.add_argument("--quality", type=int, default=0,
@@ -823,7 +884,8 @@ def main():
         auto_gender=args.auto_gender, sub_size=args.sub_size,
         trim_silence=args.trim_silence, hook=args.hook, auto_hook=args.auto_hook,
         cta=args.cta, seo=args.seo, seo_file=args.seo, seo_ai=not args.no_seo_ai,
-        gemini_model=args.gemini_model,
+        gemini_model=args.gemini_model, seo_style=args.seo_style,
+        brand=args.brand, promo=args.promo,
         sub=not args.no_sub, keep_music=args.keep_music, music_vol=args.music_vol,
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,
