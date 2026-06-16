@@ -238,6 +238,20 @@ def get_channel_videos(channel_url, limit):
     return urls
 
 
+def get_channel_videos_ordered(channel_url, oldest_first=True):
+    """Liet ke TOAN BO video cua kenh. oldest_first=True -> video CU NHAT truoc.
+    (Kenh mac dinh tra moi nhat truoc, nen dao nguoc = cu nhat truoc.)"""
+    channel_url = channel_url.strip().lstrip("﻿").strip()
+    log("Liet ke toan bo video tu kenh (kenh lon co the lau)...")
+    res = run([sys.executable, "-m", "yt_dlp", "--flat-playlist",
+               "--print", "%(url)s", channel_url])
+    urls = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith("http")]
+    if oldest_first:
+        urls = urls[::-1]
+    log(f"  Tong cong {len(urls)} video.")
+    return urls
+
+
 # ---------------- Buoc 2: Tach audio ----------------
 def extract_audio(video, workdir):
     log("Buoc 2: Tach audio...")

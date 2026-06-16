@@ -21,6 +21,7 @@ import gradio as gr
 from remake import (Options, process_one, get_channel_videos, _synth, WORK, OUTPUT,
                     apply_unique_preset, resolve_scale, DEFAULT_VOICE, MALE_VOICE)
 import fb_post
+import channel_runner as CR
 
 VOICES = [
     ("Nữ - Hoài My (vi-VN-HoaiMyNeural)", DEFAULT_VOICE),
@@ -171,6 +172,94 @@ def _post_fb(video_path, page_id, token, caption, as_reel):
     ok, msg = fb_post.post_to_page(video_path, page_id, token,
                                    caption.strip(), bool(as_reel))
     yield ("✅ Đã đăng! Xem: " + msg) if ok else ("❌ Đăng lỗi: " + msg)
+
+
+# ---------------- Chay kenh lan luot tu video cu nhat ----------------
+def _chan_key(raw, name_prefix):
+    """Tra (key_trang_thai, danh_sach_link_tay_hoac_None, la_thu_cong).
+    Nhieu dong = dan link tay (douyin); 1 dong = link kenh (bilibili/youtube/tiktok)."""
+    links = [l.strip() for l in (raw or "").splitlines() if l.strip()]
+    if len(links) > 1:
+        return "manual:" + (name_prefix or "kenh").strip(), links, True
+    return (links[0] if links else (raw or "").strip()), None, False
+
+
+def _channel_progress(channel_url, name_prefix="kenh"):
+    raw = (channel_url or "").strip()
+    if not raw:
+        return "Chưa nhập link kênh / danh sách link."
+    key, manual_links, manual = _chan_key(raw, name_prefix)
+    if manual:
+        CR.seed_order(key, manual_links)   # cap nhat danh sach link da dan
+    done, total = CR.progress(key)
+    if total == 0:
+        return ("Chưa có danh sách. Với KÊNH: tick 'Cập nhật danh sách' rồi chạy. "
+                "Với douyin: dán nhiều link (mỗi dòng 1 link).")
+    return f"Đã làm {done}/{total}. Còn lại {total - done}."
+
+
+def _run_channel(channel_url, count, name_prefix, voice, mode, aspect, quality, refresh):
+    """Lay N video CU NHAT chua lam -> remake lan luot -> nho tien do.
+    Ho tro link KENH (auto liet ke) hoac DAN NHIEU LINK tay (cho douyin)."""
+    raw = (channel_url or "").strip()
+    if not raw:
+        yield "Chưa nhập link kênh / danh sách link.", None, ""
+        return
+    key, manual_links, manual = _chan_key(raw, name_prefix)
+    subtitle_only = (mode == "Chỉ phụ đề Việt")
+    raw_mode = (mode == "Giữ nguyên gốc (nhạc gốc)")
+    scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
+    opts = Options(voice=voice, subtitle_only=subtitle_only, raw_mode=raw_mode,
+                   scale=scale, auto_hook=(not raw_mode), seo=(not raw_mode))
+    apply_unique_preset(opts)
+
+    buf = io.StringIO()
+
+    def worker():
+        try:
+            with redirect_stdout(buf), redirect_stderr(buf):
+                if manual:
+                    CR.seed_order(key, manual_links)   # nap link tay (cu nhat o tren)
+                    batch, st = CR.next_batch(key, int(count), refresh=False)
+                else:
+                    try:
+                        batch, st = CR.next_batch(key, int(count), refresh=refresh)
+                    except Exception:
+                        print("❌ Không liệt kê được kênh này.\n"
+                              "→ Douyin CHẶN duyệt cả kênh. Cách làm: mở trang user douyin, "
+                              "copy link từng video (cũ nhất trước), DÁN NHIỀU LINK vào ô "
+                              "(mỗi dòng 1 link) rồi chạy lại — tool vẫn làm lần lượt & nhớ tiến độ.\n"
+                              "(Bilibili/YouTube/TikTok thì dán 1 link kênh là tự liệt kê được.)")
+                        return
+                if not batch:
+                    print("Hết video chưa làm. (Muốn làm video mới hơn: dán thêm link / "
+                          "tick 'Cập nhật danh sách'.)")
+                    return
+                done0 = len(st.get("done", []))
+                total = len(st.get("order", []))
+                for i, u in enumerate(batch, 1):
+                    print(f"\n===== Video {i}/{len(batch)} "
+                          f"(đã làm {done0 + i - 1}/{total}) =====")
+                    print(f"  Link: {u}")
+                    try:
+                        nm = f"{name_prefix}_{done0 + i}"
+                        out = process_one(u, nm, opts)
+                        if out:
+                            CR.mark_done(key, u)
+                            print(f"  ✅ Xong: {out}")
+                    except Exception as e:
+                        print(f"  ❌ Lỗi video này, bỏ qua: {e}")
+                print("\n=== ĐỢT NÀY XONG. Bấm chạy lần nữa để làm tiếp các video kế. ===")
+        except Exception:
+            buf.write("\n" + traceback.format_exc())
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    while t.is_alive():
+        yield buf.getvalue(), gr.update(), gr.update()
+        time.sleep(0.7)
+    t.join()
+    yield buf.getvalue(), _list_videos(), _channel_progress(raw, name_prefix)
 
 
 with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
@@ -324,7 +413,45 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     "*⚠️ Đừng đăng dồn dập nhiều video/giờ — FB dễ hạn chế Page.*"
                 )
 
+        # =================== TAB 4: KENH LAM LAN LUOT ===================
+        with gr.Tab("📺 Kênh (làm lần lượt)"):
+          gr.Markdown("Lấy video **CŨ NHẤT trước**, làm vài video mỗi lượt, **nhớ đã làm tới đâu**. "
+                      "Bấm chạy lần nữa = làm tiếp video kế.\n\n"
+                      "• **Bilibili / YouTube / TikTok**: dán **1 link kênh** → tự liệt kê.\n"
+                      "• **Douyin** (chặn duyệt kênh): **dán nhiều link video** — mỗi dòng 1 link, **cũ nhất ở trên**.")
+          with gr.Row():
+            with gr.Column(scale=1):
+                c_url = gr.Textbox(label="Link KÊNH (1 dòng) HOẶC danh sách link douyin (nhiều dòng, cũ nhất ở trên)",
+                                   placeholder="Kênh: https://space.bilibili.com/...\n— hoặc —\nhttps://v.douyin.com/aaa/\nhttps://v.douyin.com/bbb/\nhttps://v.douyin.com/ccc/",
+                                   lines=4)
+                with gr.Row():
+                    c_count = gr.Number(value=3, precision=0, label="Số video mỗi lượt (2-3 là vừa)")
+                    c_name = gr.Textbox(label="Tiền tố tên file", value="kenh")
+                c_mode = gr.Radio(["Lồng tiếng Việt", "Chỉ phụ đề Việt", "Giữ nguyên gốc (nhạc gốc)"],
+                                  value="Lồng tiếng Việt", label="Kiểu xử lý")
+                c_voice = gr.Dropdown(choices=VOICES, value=DEFAULT_VOICE, label="Giọng đọc")
+                with gr.Row():
+                    c_aspect = gr.Dropdown(["9:16", "16:9", "1:1"], value="9:16", label="Tỉ lệ khung")
+                    c_quality = gr.Dropdown(choices=QUALITIES, value=1080, label="Độ nét")
+                c_refresh = gr.Checkbox(value=False,
+                    label="🔄 Cập nhật lại danh sách kênh (tick lần ĐẦU, hoặc khi kênh có video mới)")
+                with gr.Row():
+                    c_check = gr.Button("📊 Xem tiến độ")
+                    c_run_btn = gr.Button("▶ Làm tiếp lượt này", variant="primary")
+                c_status = gr.Textbox(label="Tiến độ", lines=2, interactive=False)
+            with gr.Column(scale=1):
+                c_files = gr.Files(label="⬇️ Video đã tạo (trong output/)")
+                c_log = gr.Textbox(label="Nhật ký", lines=16, max_lines=16)
+          gr.Markdown("*Mẹo: lần đầu TICK 'Cập nhật danh sách' để tải list kênh. Các lượt sau bỏ tick "
+                      "cho nhanh. Tiến độ lưu tự động — tắt tool mở lại vẫn nhớ.*")
+
     # ---- Wiring ----
+    # Tab kenh lam lan luot
+    c_check.click(_channel_progress, inputs=[c_url, c_name], outputs=[c_status])
+    c_run_btn.click(_run_channel,
+                    inputs=[c_url, c_count, c_name, c_voice, c_mode, c_aspect, c_quality, c_refresh],
+                    outputs=[c_log, c_files, c_status])
+
     # Tab dang FB
     p_refresh.click(_refresh_videos, outputs=[p_video])
     p_video.change(_load_caption, inputs=[p_video], outputs=[p_caption])
