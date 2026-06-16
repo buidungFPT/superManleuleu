@@ -72,6 +72,8 @@ class Options:
     voice_female: str = DEFAULT_VOICE
     sub: bool = True              # burn phu de
     sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
+    subtitle_only: bool = False   # CHI them phu de Viet, GIU nguyen tieng/nhac goc (khong long tieng)
+    raw_mode: bool = False        # GIU NGUYEN goc: khong STT/dich/long tieng/phu de/hook (chi chinh hinh + overlay)
     keep_music: bool = False      # giu nhac nen goc (Demucs)
     music_vol: float = 0.55       # am luong nhac nen khi tron
     crop: float = 0.0             # ty le crop moi canh (0.06 = cat 6% vien) de xoa watermark vien
@@ -84,6 +86,9 @@ class Options:
     speed: float = 1.0            # doi toc do nhe (vd 1.04) -> doi so frame/thoi luong
     normalize_audio: bool = True  # chuan hoa do to chuan nen tang (loudnorm ~ -14 LUFS)
     strip_meta: bool = True       # xoa metadata goc
+    crf: int = 23                 # muc nen x264: thap=net+nang, cao=nhe+giam net. 23 = can bang dep/nhe
+    preset: str = "fast"          # toc do encode: slow=file nho hon, fast=nhanh hon. "fast" can bang
+    audio_kbps: int = 128         # bitrate audio (128k du tot, nhe hon 160k)
     # --- Tang tuong tac / SEO ---
     trim_silence: bool = False    # cat khoang lang dau video -> vao thang noi dung
     hook: str = ""                # chu hook chen 3s dau (de trong = khong)
@@ -99,6 +104,11 @@ class Options:
     # --- Affiliate ---
     brand: str = ""               # ten shop/@handle, hien nho o goc xuyen suot video
     promo: str = ""               # chu gia/khuyen mai, vd "Chi 99k", "Giam 50%"
+    # --- Banner kieu "review phim" (cho video NGANG 16:9) ---
+    banner: bool = False          # chen 2 thanh mau tren/duoi (letterbox) + chu
+    banner_title: str = ""        # chu thanh TREN (title giat tit). De trong = khong hien
+    banner_label: str = ""        # chu thanh DUOI (nhan kenh co dinh). De trong = khong hien
+    banner_color: str = "#F5C518" # mau 2 thanh (mac dinh vang)
 
 
 def apply_unique_preset(opts: "Options"):
@@ -172,15 +182,43 @@ def ffprobe_wh(path):
 
 
 # ---------------- Buoc 1: Tai video ----------------
+def _normalize_url(url):
+    """Chuan hoa link: trich link http tu doan chia se douyin, doi feed modal_id."""
+    import re
+    url = url.strip().lstrip("﻿").strip()
+    # Nguoi dung hay dan ca cum "6.69 复制打开抖音...https://v.douyin.com/xxx/ U@Y..."
+    # -> trich link http dau tien
+    m = re.search(r"https?://[^\s]+", url)
+    if m:
+        cleaned = m.group(0).rstrip(".,;)]}")
+        if cleaned != url:
+            log(f"  Trich link tu doan chia se: {cleaned}")
+        url = cleaned
+    # Douyin feed: jingxuan?modal_id=<id> -> /video/<id>
+    m = re.search(r"douyin\.com/.*[?&]modal_id=(\d+)", url)
+    if m:
+        new = f"https://www.douyin.com/video/{m.group(1)}"
+        log(f"  Doi link douyin -> {new}")
+        return new
+    return url
+
+
 def download(url, workdir):
     log("Buoc 1: Tai video...")
-    url = url.strip().lstrip("﻿").strip()  # bo BOM + khoang trang (file links.txt co the co BOM)
+    url = _normalize_url(url)
     p = Path(url)
     if p.exists() and p.is_file():
         log(f"  Dung file local: {p}")
         return p
+    # Xoa file nguon cu: neu khong, yt-dlp thay file da ton tai se BO QUA tai
+    # -> chay lai tao ra video CU. (loi khi dung cung 1 ten cho link khac)
+    for old in workdir.glob("source.*"):
+        try:
+            old.unlink()
+        except Exception:
+            pass
     out_tpl = str(workdir / "source.%(ext)s")
-    run([sys.executable, "-m", "yt_dlp", "-f", "bv*+ba/b",
+    run([sys.executable, "-m", "yt_dlp", "-f", "bv*+ba/b", "--force-overwrites",
          "--merge-output-format", "mp4", "-o", out_tpl, url])
     vids = [v for v in workdir.glob("source.*")
             if v.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
@@ -639,7 +677,7 @@ def build_video_filter(video, srt_name, opts):
             except Exception:
                 log(f"  o delogo '{box}' sai dinh dang (can x:y:w:h), bo qua.")
     # 6. Phu de (cuoi cung)
-    if opts.sub:
+    if opts.sub and srt_name:
         fs = max(6, int(opts.sub_size))
         parts.append(f"subtitles={srt_name}:force_style='FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV=40'")
     return ",".join(parts)
@@ -680,15 +718,35 @@ def post_process(in_path, out_path, opts, trim_start):
     workdir = Path(in_path).parent
     base_dur = ffprobe_duration(in_path)
     dur2 = max(0.1, base_dur - trim_start)
-    _, H = ffprobe_wh(in_path)
+    W, H = ffprobe_wh(in_path)
+    W = W or 720
     H = H or 1280
 
     vparts, need = [], []
-    if opts.hook or opts.cta or opts.brand or opts.promo:
+    if opts.hook or opts.cta or opts.brand or opts.promo or opts.banner:
         font = _find_font()
         if font:
             import shutil
             shutil.copy(str(font), str(workdir / "font.ttf"))
+        # --- BANNER (video ngang): 2 thanh mau tren/duoi + title + nhan ---
+        # Phai dat TRUOC cac drawtext khac de khung hinh da co thanh.
+        if opts.banner:
+            bar = int(W * 0.13)   # chieu cao moi thanh ~13% be ngang
+            col = opts.banner_color or "#F5C518"
+            vparts.append(f"pad=iw:ih+{2 * bar}:0:{bar}:color={col}")
+            bcommon = "fontfile=font.ttf:fontcolor=black:x=(w-text_w)/2"
+            if opts.banner_title:
+                (workdir / "btitle.txt").write_text(
+                    _safe_draw(_wrap(opts.banner_title.upper(), 28)), encoding="utf-8")
+                vparts.append(f"drawtext={bcommon}:textfile=btitle.txt:"
+                              f"fontsize={int(bar * 0.40)}:y=({bar}-text_h)/2")
+                need.append("banner-title")
+            if opts.banner_label:
+                (workdir / "blabel.txt").write_text(
+                    _safe_draw(opts.banner_label.upper()), encoding="utf-8")
+                vparts.append(f"drawtext={bcommon}:textfile=blabel.txt:"
+                              f"fontsize={int(bar * 0.40)}:y=h-{bar}+({bar}-text_h)/2")
+                need.append("banner-label")
         # nen mo cho de doc, vien mong; chu trang
         common = ("fontfile=font.ttf:fontcolor=white:borderw=3:bordercolor=black:"
                   "box=1:boxcolor=black@0.45:boxborderw=18:x=(w-text_w)/2")
@@ -736,24 +794,29 @@ def post_process(in_path, out_path, opts, trim_start):
         cmd += ["-vf", ",".join(vparts)]
     if need_speed:
         cmd += ["-af", f"atempo={opts.speed:.4f}"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-            "-c:a", "aac", "-b:a", "160k", str(out_path)]
+    cmd += ["-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf),
+            "-c:a", "aac", "-b:a", f"{opts.audio_kbps}k", str(out_path)]
     run(cmd, cwd=str(workdir))
 
 
 def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     log("Buoc 8: Ghep video + giong moi + toi uu nen tang...")
-    workdir = Path(srt_path).parent
-    vf = build_video_filter(video, Path(srt_path).name, opts)
+    workdir = Path(srt_path).parent if srt_path else Path(video).parent
+    srt_name = Path(srt_path).name if srt_path else ""
+    vf = build_video_filter(video, srt_name, opts)
 
     # Co can hau ky (cat lang/hook/cta/brand/promo/speed) khong?
     need_post = (trim_start > 0.01 or opts.hook or opts.cta or opts.brand or opts.promo
-                 or abs(opts.speed - 1.0) > 0.001)
+                 or opts.banner or abs(opts.speed - 1.0) > 0.001)
     target = (workdir / "base.mp4") if need_post else out_path
 
-    cmd = [FFMPEG, "-y", "-i", str(video), "-i", str(audio_wav)]
+    # audio_wav=None -> giu nguyen am thanh goc cua video (che do chi phu de)
+    keep_orig_audio = audio_wav is None
+    cmd = [FFMPEG, "-y", "-i", str(video)]
+    if not keep_orig_audio:
+        cmd += ["-i", str(audio_wav)]
     if vf:
-        cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+        cmd += ["-vf", vf, "-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf)]
     else:
         cmd += ["-c:v", "copy"]
     if opts.fps and opts.fps > 0:
@@ -761,10 +824,13 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     af = []
     if opts.normalize_audio:
         af.append("loudnorm=I=-14:TP=-1.5:LRA=11")
-    cmd += ["-map", "0:v:0", "-map", "1:a:0"]
-    if af:
-        cmd += ["-af", ",".join(af)]
-    cmd += ["-c:a", "aac", "-b:a", "160k"]
+    # apad: don audio im lang cho DAI bang video -> -shortest cat dung do dai video,
+    # tranh loi audio long tieng ngan hon video lam CAT NGAN phan duoi.
+    af.append("apad")
+    audio_src = "0:a:0" if keep_orig_audio else "1:a:0"
+    cmd += ["-map", "0:v:0", "-map", audio_src]
+    cmd += ["-af", ",".join(af)]
+    cmd += ["-c:a", "aac", "-b:a", f"{opts.audio_kbps}k"]
     if opts.strip_meta:
         cmd += ["-map_metadata", "-1"]
     cmd += ["-shortest", str(target)]
@@ -782,12 +848,34 @@ def process_one(url, name, opts: Options):
     workdir.mkdir(exist_ok=True)
 
     video = download(url, workdir)
+
+    # CHE DO GIU NGUYEN GOC: khong STT/dich/long tieng/phu de/hook.
+    # Giu thang am thanh + nhac goc (chac chan co tieng), chi toi uu hinh + overlay tay.
+    if opts.raw_mode:
+        log("Che do GIU NGUYEN GOC: bo qua STT/dich/long tieng/phu de. Giu am thanh goc.")
+        opts.sub = False
+        opts.auto_hook = False
+        opts.trim_silence = False
+        out_path = OUTPUT / f"{name}.mp4"
+        mux(video, None, None, out_path, opts, 0.0)
+        log(f"XONG! Video tai: {out_path}")
+        return out_path
+
     wav = extract_audio(video, workdir)
     segments = transcribe(wav, opts.model, opts.lang)
     if not segments:
-        log("Khong co thoai nao -> dung.")
-        return None
-    if opts.auto_gender:
+        # Video chi co nhac / khong loi thoai (hay gap o video affiliate):
+        # VAN xuat duoc -> giu nguyen am thanh goc, bo phu de & long tieng,
+        # nhung van toi uu hinh (crop/scale/grade) + overlay (brand/promo/gia/banner/cta).
+        log("Khong co thoai (chi nhac/hinh) -> giu am thanh goc, chi toi uu hinh + overlay.")
+        opts.sub = False           # khong co gi de lam phu de
+        opts.auto_hook = False     # khong co noi dung de tu sinh hook
+        opts.trim_silence = False  # khong biet moc thoai -> khong cat
+        out_path = OUTPUT / f"{name}.mp4"
+        mux(video, None, None, out_path, opts, 0.0)
+        log(f"XONG! Video tai: {out_path}")
+        return out_path
+    if opts.auto_gender and not opts.subtitle_only:
         detect_genders(wav, segments, opts)
     segments = translate_segments(segments)
 
@@ -797,10 +885,26 @@ def process_one(url, name, opts: Options):
         json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # SEO + auto hook (truoc khi render de co the chen hook)
-    if opts.seo or (opts.auto_hook and not opts.hook):
+    if opts.seo or (opts.auto_hook and not opts.hook) or (opts.banner and not opts.banner_title):
         seo_data = generate_seo(segments, name, opts)
         if seo_data and opts.auto_hook and not opts.hook:
             opts.hook = seo_data.get("hook", "")
+        # Banner ngang: neu chua nhap title -> lay title giat tit tu SEO
+        if seo_data and opts.banner and not opts.banner_title:
+            opts.banner_title = seo_data.get("title", "")
+
+    # Cat khoang lang dau: bo phan truoc cau thoai dau tien
+    trim_start = 0.0
+    if opts.trim_silence and segments:
+        trim_start = max(0.0, segments[0]["start"] - 0.3)
+    out_path = OUTPUT / f"{name}.mp4"
+
+    # Che do CHI PHU DE: giu nguyen tieng + nhac goc, khong long tieng
+    if opts.subtitle_only:
+        log("  Che do chi phu de: giu nguyen am thanh goc.")
+        mux(video, None, srt_path, out_path, opts, trim_start)
+        log(f"XONG! Video tai: {out_path}")
+        return out_path
 
     dub = build_dub_track(segments, opts.voice, workdir, opts.rate, opts.pitch)
 
@@ -815,12 +919,6 @@ def process_one(url, name, opts: Options):
         except Exception as e:
             log(f"  Tach nhac nen that bai ({e}) -> dung giong Viet khong nhac nen.")
 
-    # Cat khoang lang dau: bo phan truoc cau thoai dau tien
-    trim_start = 0.0
-    if opts.trim_silence and segments:
-        trim_start = max(0.0, segments[0]["start"] - 0.3)
-
-    out_path = OUTPUT / f"{name}.mp4"
     mux(video, final_audio, srt_path, out_path, opts, trim_start)
     log(f"XONG! Video tai: {out_path}")
     return out_path
@@ -838,6 +936,15 @@ def main():
     ap.add_argument("--auto-gender", action="store_true",
                     help="Tu nhan giong nam/nu va long tieng tuong ung")
     ap.add_argument("--sub-size", type=int, default=12, help="Co chu phu de (mac dinh 12)")
+    ap.add_argument("--subtitle-only", action="store_true",
+                    help="Chi them phu de Viet, giu nguyen tieng/nhac goc (khong long tieng)")
+    ap.add_argument("--raw", action="store_true",
+                    help="Giu nguyen goc: khong STT/dich/long tieng/phu de/hook, giu am thanh goc")
+    ap.add_argument("--crf", type=int, default=23,
+                    help="Muc nen x264 (18-28): nho=net+nang, lon=nhe+giam net. 23 can bang")
+    ap.add_argument("--preset", default="fast",
+                    help="Preset x264 (ultrafast..slow): cham hon = file nho hon")
+    ap.add_argument("--audio-kbps", type=int, default=128, help="Bitrate audio, vd 128")
     # --- Tang tuong tac / SEO ---
     ap.add_argument("--trim-silence", action="store_true", help="Cat khoang lang dau video")
     ap.add_argument("--hook", default="", help="Chu hook chen 3s dau")
@@ -851,6 +958,14 @@ def main():
                     help="Kieu SEO: normal hoac affiliate (caption chot don)")
     ap.add_argument("--brand", default="", help="Ten shop/@handle hien o goc video")
     ap.add_argument("--promo", default="", help="Chu gia/khuyen mai, vd 'Chi 99k'")
+    ap.add_argument("--hook-secs", type=float, default=3.0,
+                    help="Hook hien bao nhieu giay roi tat (vd 1.5 cho video doc kieu cover)")
+    ap.add_argument("--banner", action="store_true",
+                    help="Chen 2 thanh mau tren/duoi + chu (kieu review phim, cho video NGANG)")
+    ap.add_argument("--banner-title", default="",
+                    help="Chu thanh TREN (de trong + --banner -> tu lay title SEO)")
+    ap.add_argument("--banner-label", default="", help="Chu thanh DUOI (nhan kenh co dinh)")
+    ap.add_argument("--banner-color", default="#F5C518", help="Mau 2 thanh (mac dinh vang)")
     ap.add_argument("--aspect", default="", choices=["", "9:16", "16:9", "1:1"],
                     help="Ty le khung hinh")
     ap.add_argument("--quality", type=int, default=0,
@@ -882,10 +997,14 @@ def main():
         model=args.model, lang=args.lang, voice=args.voice,
         rate=args.rate, pitch=args.pitch,
         auto_gender=args.auto_gender, sub_size=args.sub_size,
+        subtitle_only=args.subtitle_only, raw_mode=args.raw,
+        crf=args.crf, preset=args.preset, audio_kbps=args.audio_kbps,
         trim_silence=args.trim_silence, hook=args.hook, auto_hook=args.auto_hook,
         cta=args.cta, seo=args.seo, seo_file=args.seo, seo_ai=not args.no_seo_ai,
         gemini_model=args.gemini_model, seo_style=args.seo_style,
-        brand=args.brand, promo=args.promo,
+        brand=args.brand, promo=args.promo, hook_secs=args.hook_secs,
+        banner=args.banner, banner_title=args.banner_title,
+        banner_label=args.banner_label, banner_color=args.banner_color,
         sub=not args.no_sub, keep_music=args.keep_music, music_vol=args.music_vol,
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,
