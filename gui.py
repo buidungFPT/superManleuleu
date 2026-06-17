@@ -56,13 +56,13 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
          seo_style="normal", brand="", promo="", subtitle_only=False,
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
-         raw_mode=False, crf=23):
+         raw_mode=False, crf=23, translate_ai=True, sub_box=True):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
         model=model, voice=voice,
         rate=f"{int(rate_pct):+d}%", pitch=f"{int(pitch_hz):+d}Hz",
-        auto_gender=auto_gender, sub=sub, sub_size=int(sub_size),
+        auto_gender=auto_gender, sub=sub, sub_size=int(sub_size), sub_box=sub_box,
         subtitle_only=subtitle_only, keep_music=keep_music,
         music_vol=float(music_vol), crop=float(crop), delogo=delogo.strip(),
         scale=scale, fps=int(fps), grade=grade, mirror=mirror,
@@ -74,7 +74,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         hook_secs=float(hook_secs),
         banner=banner, banner_title=banner_title.strip(),
         banner_label=banner_label.strip(),
-        raw_mode=raw_mode, crf=int(crf),
+        raw_mode=raw_mode, crf=int(crf), translate_ai=translate_ai,
     )
     if unique:
         apply_unique_preset(opts)
@@ -287,6 +287,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 with gr.Row():
                     sub = gr.Checkbox(value=True, label="Burn phụ đề Việt")
                     sub_size = gr.Slider(8, 28, value=12, step=1, label="Cỡ chữ phụ đề (nhỏ ~ 10-12)")
+                sub_box = gr.Checkbox(value=True, label="⬜ Phụ đề chữ ĐEN nền TRẮNG (bỏ tick = chữ trắng viền đen)")
                 subtitle_only = gr.Checkbox(value=False, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
                 raw_mode = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
                 keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn) — chỉ khi CÓ lồng tiếng")
@@ -330,6 +331,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                         seo = gr.Checkbox(value=True, label="Tạo gói SEO (hiện bên phải để copy)")
                         seo_file = gr.Checkbox(value=False, label="Lưu thành file (ngoài hiển thị)")
                     seo_ai = gr.Checkbox(value=True, label="Dùng AI Gemini (cần GEMINI_API_KEY; không có/lỗi key → không tạo)")
+                    translate_ai_cb = gr.Checkbox(value=True,
+                        label="🌐 Dịch bằng AI Gemini (SÁT NGHĨA, tự nhiên hơn Google — cần GEMINI_API_KEY)")
                     gemini_model = gr.Textbox(label="Model Gemini (để trống = gemini-2.5-flash)", value="")
                     gr.Markdown("*Chưa có GEMINI_API_KEY thì không tạo SEO. Lấy key tại aistudio.google.com.*")
 
@@ -470,7 +473,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 grade, mirror, speed, normalize,
                 trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
                 gr.State("normal"), gr.State(""), gr.State(""), subtitle_only,
-                hook_secs, banner, banner_title, banner_label, raw_mode, crf],
+                hook_secs, banner, banner_title, banner_label, raw_mode, crf,
+                translate_ai_cb, sub_box],
         outputs=[out_video, out_files, out_seo, out_log],
     )
 

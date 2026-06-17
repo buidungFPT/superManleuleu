@@ -72,6 +72,7 @@ class Options:
     voice_female: str = DEFAULT_VOICE
     sub: bool = True              # burn phu de
     sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
+    sub_box: bool = True          # phu de chu DEN tren nen TRANG (True) hay chu trang vien den (False)
     subtitle_only: bool = False   # CHI them phu de Viet, GIU nguyen tieng/nhac goc (khong long tieng)
     raw_mode: bool = False        # GIU NGUYEN goc: khong STT/dich/long tieng/phu de/hook (chi chinh hinh + overlay)
     keep_music: bool = False      # giu nhac nen goc (Demucs)
@@ -89,16 +90,19 @@ class Options:
     crf: int = 23                 # muc nen x264: thap=net+nang, cao=nhe+giam net. 23 = can bang dep/nhe
     preset: str = "fast"          # toc do encode: slow=file nho hon, fast=nhanh hon. "fast" can bang
     audio_kbps: int = 128         # bitrate audio (128k du tot, nhe hon 160k)
+    clean_work: bool = True       # xoa file tam trong work/<name> sau khi xuat xong (giu seo.txt)
     # --- Tang tuong tac / SEO ---
     trim_silence: bool = False    # cat khoang lang dau video -> vao thang noi dung
     hook: str = ""                # chu hook chen 3s dau (de trong = khong)
     auto_hook: bool = False       # tu sinh hook tu noi dung (neu hook de trong)
     hook_secs: float = 3.0
+    hook_color: str = "orange"    # mau chu hook (vien den quanh chu)
     cta: str = ""                 # chu keu goi cuoi video (de trong = khong)
     cta_secs: float = 3.0
     seo: bool = False             # tao goi SEO (de hien tren giao dien)
     seo_file: bool = False        # ngoai hien thi, con luu thanh file output/<name>.txt
     seo_ai: bool = True           # dung Gemini neu co GEMINI_API_KEY, khong thi heuristic
+    translate_ai: bool = True      # dich bang Gemini (sat nghia, tu nhien) neu co key; khong thi Google
     gemini_model: str = ""        # mac dinh lay tu env GEMINI_MODEL hoac gemini-2.5-flash
     seo_style: str = "normal"     # "normal" | "affiliate" (caption chot don ban hang)
     # --- Affiliate ---
@@ -368,6 +372,104 @@ def detect_genders(wav16k, segments, opts):
 
 
 # ---------------- Buoc 4: Dich ----------------
+def _gemini_translate_batch(lines, key, model):
+    """Dich 1 lo cau thoai Trung -> Viet bang Gemini (sat nghia, tu nhien, ngan gon).
+    Tra list cung so phan tu, dung thu tu. Loi -> raise."""
+    import time
+    # pyrefly: ignore [missing-import]
+    from google import genai
+    client = genai.Client(api_key=key)
+    numbered = "\n".join(f"[{i+1}] {t}" for i, t in enumerate(lines))
+    prompt = (
+        "Bạn là dịch giả phụ đề phim/clip Trung Quốc sang tiếng Việt. "
+        "Dịch các câu thoại sau sang tiếng Việt sao cho:\n"
+        "- SÁT NGHĨA, đúng ngữ cảnh hội thoại (các câu liền mạch với nhau).\n"
+        "- TỰ NHIÊN như người Việt nói, NGẮN GỌN (để lồng tiếng/phụ đề), không lan man, không thêm ý.\n"
+        "- Giữ ĐÚNG số dòng và thứ tự; mỗi dòng dịch độc lập 1 câu.\n"
+        f"Trả về DUY NHẤT một JSON mảng gồm đúng {len(lines)} chuỗi (bản dịch theo thứ tự), "
+        "không kèm giải thích.\n\nCÁC CÂU:\n" + numbered
+    )
+    last = None
+    for attempt in range(3):
+        try:
+            resp = client.models.generate_content(model=model, contents=prompt)
+            break
+        except Exception as e:
+            last = e
+            time.sleep(3 * (attempt + 1))
+    else:
+        raise last
+    raw = (resp.text or "").strip()
+    a, b = raw.find("["), raw.rfind("]")
+    arr = json.loads(raw[a:b + 1])
+    out = [str(x).strip() for x in arr]
+    if len(out) != len(lines):
+        raise RuntimeError(f"Gemini tra ve {len(out)} dong, can {len(lines)}")
+    return out
+
+
+def _has_cjk(s):
+    """Con ky tu chu Han -> coi nhu CHUA dich xong."""
+    return any("一" <= ch <= "鿿" for ch in (s or ""))
+
+
+def translate_segments_ai(segments, key, model, batch=25):
+    """Dich toan bo segment bang Gemini theo lo (giu ngu canh).
+    Lo loi -> fallback Google. Cuoi cung QUET LAI cac doan chua dich -> dich lai."""
+    log(f"Buoc 4: Dich Trung -> Viet bang AI Gemini ({model})...")
+    # pyrefly: ignore [missing-import]
+    from deep_translator import GoogleTranslator
+    gt = None
+    n_lo = (len(segments) + batch - 1) // batch
+    for start in range(0, len(segments), batch):
+        chunk = segments[start:start + batch]
+        lines = [s["text"] for s in chunk]
+        try:
+            vis = _gemini_translate_batch(lines, key, model)
+        except Exception as e:
+            log(f"  Lo {start//batch+1}/{n_lo} dich AI loi ({str(e)[:50]}) -> Google cho lo nay.")
+            if gt is None:
+                gt = GoogleTranslator(source="zh-CN", target="vi")
+            vis = []
+            for t in lines:
+                try:
+                    vis.append(gt.translate(t) or t)
+                except Exception:
+                    vis.append(t)
+        for s, vi in zip(chunk, vis):
+            s["vi"] = vi
+            print(f"    {s['text']}  =>  {vi}", flush=True)
+
+    # --- QUET LAI: doan nao rong hoac con chu Trung -> dich lai (AI roi Google) ---
+    missed = [i for i, s in enumerate(segments) if not s.get("vi") or _has_cjk(s["vi"])]
+    if missed:
+        log(f"  Co {len(missed)} doan chua dich xong -> dich lai...")
+        for st in range(0, len(missed), 15):
+            grp = missed[st:st + 15]
+            lines = [segments[i]["text"] for i in grp]
+            try:
+                vis = _gemini_translate_batch(lines, key, model)
+            except Exception:
+                vis = None
+            if vis and len(vis) == len(grp):
+                for i, vi in zip(grp, vis):
+                    segments[i]["vi"] = vi
+        # con sot -> Google tung cau
+        still = [i for i in missed if not segments[i].get("vi") or _has_cjk(segments[i]["vi"])]
+        if still:
+            if gt is None:
+                gt = GoogleTranslator(source="zh-CN", target="vi")
+            for i in still:
+                try:
+                    out = gt.translate(segments[i]["text"])
+                    if out:
+                        segments[i]["vi"] = out
+                except Exception:
+                    pass
+        log(f"  Da dich lai, con {sum(1 for i in missed if _has_cjk(segments[i].get('vi','')))} doan khong dich duoc.")
+    return segments
+
+
 def translate_segments(segments):
     log("Buoc 4: Dich Trung -> Viet...")
     import time
@@ -586,7 +688,8 @@ def _gemini_seo(text_vi, key, model, style="normal"):
             "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt cách nhau bởi dấu cách). "
             "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
         )
-    # Thu lai vai lan vi Gemini hay bao 503/429 tam thoi
+    # Thu lai vai lan vi Gemini hay bao 503/429 tam thoi.
+    # Voi 429 (het quota tam thoi) cho lau hon (free tier RPM thap, thuong reset ~30-60s).
     last = None
     for attempt in range(3):
         try:
@@ -594,7 +697,8 @@ def _gemini_seo(text_vi, key, model, style="normal"):
             break
         except Exception as e:
             last = e
-            time.sleep(3 * (attempt + 1))
+            wait = 20 * (attempt + 1) if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e) else 3 * (attempt + 1)
+            time.sleep(wait)
     else:
         raise last
     raw = (resp.text or "").strip()
@@ -693,7 +797,14 @@ def build_video_filter(video, srt_name, opts):
     # 6. Phu de (cuoi cung)
     if opts.sub and srt_name:
         fs = max(6, int(opts.sub_size))
-        parts.append(f"subtitles={srt_name}:force_style='FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV=40'")
+        if opts.sub_box:
+            # Chu DEN tren nen TRANG (BorderStyle=3 = hop nen dac). Mau ASS = &HAABBGGRR
+            style = (f"FontName=Arial,FontSize={fs},PrimaryColour=&H00000000,"
+                     f"OutlineColour=&H00FFFFFF,BorderStyle=3,Outline=4,Shadow=0,MarginV=40")
+        else:
+            # Chu trang vien den (kieu cu)
+            style = f"FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV=40"
+        parts.append(f"subtitles={srt_name}:force_style='{style}'")
     return ",".join(parts)
 
 
@@ -715,6 +826,26 @@ def _wrap(text, width=18):
     if cur:
         lines.append(cur)
     return "\n".join(lines)
+
+
+def _banner_block(text, W):
+    """Tinh (text_wrap, fontsize, chieu_cao_thanh) cho 1 thanh banner.
+    Thanh CAO VUA DU chua het chu -> khong bao gio cat. Text rong -> thanh mong."""
+    text = (text or "").upper().strip()
+    if not text:
+        return "", 0, int(W * 0.09)
+    chosen_fs, wrapped, nlines = int(W * 0.034), text, 1
+    for frac in (0.034, 0.030, 0.026, 0.023, 0.020):
+        fs = max(12, int(W * frac))
+        cpl = max(6, int(W * 0.90 / (fs * 0.54)))   # so ky tu/dong vua be ngang
+        wrapped = _wrap(text, cpl)
+        nlines = wrapped.count("\n") + 1
+        chosen_fs = fs
+        if nlines <= 2:                              # uu tien toi da 2 dong
+            break
+    line_h = chosen_fs * 1.45
+    bar_h = int(nlines * line_h + chosen_fs * 1.0)   # + le tren duoi cho thoang
+    return wrapped, chosen_fs, bar_h
 
 
 def _find_font():
@@ -745,21 +876,21 @@ def post_process(in_path, out_path, opts, trim_start):
         # --- BANNER (video ngang): 2 thanh mau tren/duoi + title + nhan ---
         # Phai dat TRUOC cac drawtext khac de khung hinh da co thanh.
         if opts.banner:
-            bar = int(W * 0.13)   # chieu cao moi thanh ~13% be ngang
             col = opts.banner_color or "#F5C518"
-            vparts.append(f"pad=iw:ih+{2 * bar}:0:{bar}:color={col}")
+            # Moi thanh cao vua du chua chu (top cho title, bottom cho label)
+            wt, fst, top_h = _banner_block(opts.banner_title, W)
+            wl, fsl, bot_h = _banner_block(opts.banner_label, W)
+            vparts.append(f"pad=iw:ih+{top_h + bot_h}:0:{top_h}:color={col}")
             bcommon = "fontfile=font.ttf:fontcolor=black:x=(w-text_w)/2"
-            if opts.banner_title:
-                (workdir / "btitle.txt").write_text(
-                    _safe_draw(_wrap(opts.banner_title.upper(), 28)), encoding="utf-8")
+            if wt:
+                (workdir / "btitle.txt").write_text(_safe_draw(wt), encoding="utf-8")
                 vparts.append(f"drawtext={bcommon}:textfile=btitle.txt:"
-                              f"fontsize={int(bar * 0.40)}:y=({bar}-text_h)/2")
+                              f"fontsize={fst}:y=({top_h}-text_h)/2")
                 need.append("banner-title")
-            if opts.banner_label:
-                (workdir / "blabel.txt").write_text(
-                    _safe_draw(opts.banner_label.upper()), encoding="utf-8")
+            if wl:
+                (workdir / "blabel.txt").write_text(_safe_draw(wl), encoding="utf-8")
                 vparts.append(f"drawtext={bcommon}:textfile=blabel.txt:"
-                              f"fontsize={int(bar * 0.40)}:y=h-{bar}+({bar}-text_h)/2")
+                              f"fontsize={fsl}:y=h-{bot_h}+({bot_h}-text_h)/2")
                 need.append("banner-label")
         # nen mo cho de doc, vien mong; chu trang
         common = ("fontfile=font.ttf:fontcolor=white:borderw=3:bordercolor=black:"
@@ -767,7 +898,10 @@ def post_process(in_path, out_path, opts, trim_start):
         if opts.hook:
             (workdir / "hook.txt").write_text(_safe_draw(_wrap(opts.hook, 18)), encoding="utf-8")
             fs = int(H * 0.05)   # ~64px tren video cao 1280; vua khung, it tran le
-            vparts.append(f"drawtext={common}:textfile=hook.txt:fontsize={fs}:y=h*0.10:"
+            # Hook: chu CAM, vien DEN day quanh chu, KHONG hop nen (kieu Reels viral)
+            hook_style = (f"fontfile=font.ttf:fontcolor={opts.hook_color}:borderw=6:"
+                          "bordercolor=black:shadowx=0:shadowy=0:x=(w-text_w)/2")
+            vparts.append(f"drawtext={hook_style}:textfile=hook.txt:fontsize={fs}:y=h*0.10:"
                           f"enable='between(t,0,{opts.hook_secs:.2f})'")
             need.append("hook")
         if opts.cta:
@@ -826,6 +960,7 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
 
     # audio_wav=None -> giu nguyen am thanh goc cua video (che do chi phu de)
     keep_orig_audio = audio_wav is None
+    vdur = ffprobe_duration(video)   # do dai chuan = do dai VIDEO goc
     cmd = [FFMPEG, "-y", "-i", str(video)]
     if not keep_orig_audio:
         cmd += ["-i", str(audio_wav)]
@@ -847,11 +982,35 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     cmd += ["-c:a", "aac", "-b:a", f"{opts.audio_kbps}k"]
     if opts.strip_meta:
         cmd += ["-map_metadata", "-1"]
-    cmd += ["-shortest", str(target)]
+    # Cat cung theo do dai VIDEO (apad da don audio cho du dai) -> khong bi cat ngan,
+    # cung khong bi keo dai do audio thua. -shortest khong dang tin khi dung apad.
+    if vdur > 0.1:
+        cmd += ["-t", f"{vdur:.3f}", str(target)]
+    else:
+        cmd += ["-shortest", str(target)]
     run(cmd, cwd=str(workdir))
 
     if need_post:
         post_process(target, out_path, opts, trim_start)
+
+
+def _cleanup_work(workdir, keep=("seo.txt", "sub.srt", "transcript.json")):
+    """Xoa file tam trong work/<name> sau khi xuat video thanh cong.
+    Giu lai seo.txt (GUI doc) + sub.srt/transcript.json (de viet/tao lai SEO khi can)."""
+    import shutil
+    if not workdir.exists():
+        return
+    for item in list(workdir.iterdir()):
+        if item.name in keep:
+            continue
+        try:
+            if item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink()
+        except Exception:
+            pass
+    log(f"  Da don file tam trong work/{workdir.name} (giu lai SEO).")
 
 
 # ---------------- Pipeline cho 1 video ----------------
@@ -872,6 +1031,8 @@ def process_one(url, name, opts: Options):
         opts.trim_silence = False
         out_path = OUTPUT / f"{name}.mp4"
         mux(video, None, None, out_path, opts, 0.0)
+        if opts.clean_work:
+            _cleanup_work(workdir)
         log(f"XONG! Video tai: {out_path}")
         return out_path
 
@@ -887,11 +1048,19 @@ def process_one(url, name, opts: Options):
         opts.trim_silence = False  # khong biet moc thoai -> khong cat
         out_path = OUTPUT / f"{name}.mp4"
         mux(video, None, None, out_path, opts, 0.0)
+        if opts.clean_work:
+            _cleanup_work(workdir)
         log(f"XONG! Video tai: {out_path}")
         return out_path
     if opts.auto_gender and not opts.subtitle_only:
         detect_genders(wav, segments, opts)
-    segments = translate_segments(segments)
+    # Dich: uu tien AI Gemini (sat nghia hon) neu co key; khong thi Google Translate
+    _gkey = os.environ.get("GEMINI_API_KEY", "").strip()
+    if opts.translate_ai and _gkey:
+        _gmodel = opts.gemini_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        segments = translate_segments_ai(segments, _gkey, _gmodel)
+    else:
+        segments = translate_segments(segments)
 
     srt_path = workdir / "sub.srt"
     write_srt(segments, srt_path)
@@ -917,6 +1086,8 @@ def process_one(url, name, opts: Options):
     if opts.subtitle_only:
         log("  Che do chi phu de: giu nguyen am thanh goc.")
         mux(video, None, srt_path, out_path, opts, trim_start)
+        if opts.clean_work:
+            _cleanup_work(workdir)
         log(f"XONG! Video tai: {out_path}")
         return out_path
 
@@ -934,6 +1105,8 @@ def process_one(url, name, opts: Options):
             log(f"  Tach nhac nen that bai ({e}) -> dung giong Viet khong nhac nen.")
 
     mux(video, final_audio, srt_path, out_path, opts, trim_start)
+    if opts.clean_work:
+        _cleanup_work(workdir)
     log(f"XONG! Video tai: {out_path}")
     return out_path
 
@@ -959,6 +1132,8 @@ def main():
     ap.add_argument("--preset", default="fast",
                     help="Preset x264 (ultrafast..slow): cham hon = file nho hon")
     ap.add_argument("--audio-kbps", type=int, default=128, help="Bitrate audio, vd 128")
+    ap.add_argument("--keep-work", action="store_true",
+                    help="Giu lai file tam trong work/ (mac dinh tu xoa sau khi xuat xong)")
     # --- Tang tuong tac / SEO ---
     ap.add_argument("--trim-silence", action="store_true", help="Cat khoang lang dau video")
     ap.add_argument("--hook", default="", help="Chu hook chen 3s dau")
@@ -967,6 +1142,8 @@ def main():
     ap.add_argument("--seo", action="store_true", help="Xuat file title+hashtag+mo ta")
     ap.add_argument("--no-seo-ai", action="store_true",
                     help="Khong dung Gemini, chi dung ban mien phi")
+    ap.add_argument("--no-translate-ai", action="store_true",
+                    help="Khong dich bang Gemini, dung Google Translate (kem sat nghia hon)")
     ap.add_argument("--gemini-model", default="", help="Model Gemini (mac dinh gemini-2.5-flash)")
     ap.add_argument("--seo-style", default="normal", choices=["normal", "affiliate"],
                     help="Kieu SEO: normal hoac affiliate (caption chot don)")
@@ -1013,8 +1190,10 @@ def main():
         auto_gender=args.auto_gender, sub_size=args.sub_size,
         subtitle_only=args.subtitle_only, raw_mode=args.raw,
         crf=args.crf, preset=args.preset, audio_kbps=args.audio_kbps,
+        clean_work=not args.keep_work,
         trim_silence=args.trim_silence, hook=args.hook, auto_hook=args.auto_hook,
         cta=args.cta, seo=args.seo, seo_file=args.seo, seo_ai=not args.no_seo_ai,
+        translate_ai=not args.no_translate_ai,
         gemini_model=args.gemini_model, seo_style=args.seo_style,
         brand=args.brand, promo=args.promo, hook_secs=args.hook_secs,
         banner=args.banner, banner_title=args.banner_title,
