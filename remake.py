@@ -71,6 +71,9 @@ class Options:
     auto_gender: bool = False     # tu nhan giong nam/nu -> long tieng tuong ung
     voice_male: str = MALE_VOICE
     voice_female: str = DEFAULT_VOICE
+    tts_engine: str = "edge"      # "edge" (Microsoft, free) hoac "fpt" (FPT.AI, giong Viet native, can FPT_API_KEY)
+    fpt_voice: str = "banmai"     # giong FPT: banmai/thuminh/lannhi/leminh/myan/giahuy/ngoclam/linhsan/minhquang
+    fpt_speed: int = 0            # toc do FPT: -3..3 (0 = binh thuong)
     sub: bool = True              # burn phu de
     sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
     sub_box: bool = True          # phu de chu DEN tren nen TRANG (True) hay chu trang vien den (False)
@@ -614,6 +617,54 @@ async def _synth(text, voice, out_path, rate="+0%", pitch="+0Hz"):
     await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(str(out_path))
 
 
+def fpt_available():
+    return bool(os.environ.get("FPT_API_KEY", "").strip())
+
+
+def _fpt_synth(text, out_path, voice="banmai", speed=0):
+    """Goi FPT.AI TTS (API chinh thuc). Tra ve URL mp3 (tao bat dong bo) -> tai ve out_path.
+    Loi -> raise (de caller fallback edge-tts)."""
+    # pyrefly: ignore [missing-import]
+    import requests
+    import time as _t
+    key = os.environ.get("FPT_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Chua co FPT_API_KEY")
+    headers = {"api_key": key, "voice": voice, "speed": str(speed)}
+    r = requests.post("https://api.fpt.ai/hmi/tts/v5",
+                      data=text.encode("utf-8"), headers=headers, timeout=30)
+    j = r.json()
+    if str(j.get("error", 0)) not in ("0", "None"):
+        raise RuntimeError(f"FPT loi: {j.get('message')}")
+    url = j.get("async")
+    if not url:
+        raise RuntimeError(f"FPT khong tra URL ({j})")
+    # File tao bat dong bo: doi vai giay roi tai (toi da ~10s)
+    last = None
+    for _ in range(20):
+        _t.sleep(0.6)
+        try:
+            a = requests.get(url, timeout=30)
+            if a.status_code == 200 and a.content and len(a.content) > 800:
+                Path(out_path).write_bytes(a.content)
+                return
+            last = a.status_code
+        except Exception as e:
+            last = str(e)[:40]
+    raise RuntimeError(f"FPT tai file that bai (last={last})")
+
+
+def synth_one(text, out_path, opts, seg_voice, rate, pitch):
+    """Sinh 1 clip giong doc theo engine da chon. FPT loi -> fallback edge-tts."""
+    if getattr(opts, "tts_engine", "edge") == "fpt" and fpt_available():
+        try:
+            _fpt_synth(text, out_path, opts.fpt_voice, opts.fpt_speed)
+            return
+        except Exception as e:
+            log(f"  FPT TTS loi ({str(e)[:60]}) -> dung edge-tts cho doan nay.")
+    asyncio.run(_synth(text, seg_voice, out_path, rate, pitch))
+
+
 def fit_clip(in_path, out_path, target_dur):
     """Ep clip TTS vua dung khoang thoi gian target_dur (giay)."""
     dur = ffprobe_duration(in_path)
@@ -636,9 +687,11 @@ def fit_clip(in_path, out_path, target_dur):
         os.replace(padded, out_path)
 
 
-def build_dub_track(segments, voice, workdir, rate="+0%", pitch="+0Hz"):
+def build_dub_track(segments, opts, workdir):
     """Tao 1 track audio long tieng Viet, dong bo theo timestamp goc."""
-    log("Buoc 5: Tao giong long tieng Viet (TTS)...")
+    voice, rate, pitch = opts.voice, opts.rate, opts.pitch
+    eng = "FPT.AI" if (getattr(opts, "tts_engine", "edge") == "fpt" and fpt_available()) else "edge-tts"
+    log(f"Buoc 5: Tao giong long tieng Viet (TTS - {eng})...")
     clips_dir = workdir / "clips"
     clips_dir.mkdir(exist_ok=True)
 
@@ -659,7 +712,7 @@ def build_dub_track(segments, voice, workdir, rate="+0%", pitch="+0Hz"):
         ok = False
         for attempt in range(3):
             try:
-                asyncio.run(_synth(s["vi"], seg_voice, raw, rate, pitch))
+                synth_one(s["vi"], raw, opts, seg_voice, rate, pitch)
                 ok = True
                 break
             except Exception as e:
@@ -1185,7 +1238,7 @@ def process_one(url, name, opts: Options):
         log(f"XONG! Video tai: {out_path}")
         return out_path
 
-    dub = build_dub_track(segments, opts.voice, workdir, opts.rate, opts.pitch)
+    dub = build_dub_track(segments, opts, workdir)
 
     final_audio = dub
     if opts.keep_music:

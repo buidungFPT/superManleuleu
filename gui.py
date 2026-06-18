@@ -24,8 +24,8 @@ def _load_user_keys():
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
-            for name in ("GROQ_API_KEY", "GEMINI_API_KEY", "FB_PAGE_TOKEN", "FB_PAGE_ID",
-                         "GROQ_MODEL", "GEMINI_MODEL"):
+            for name in ("GROQ_API_KEY", "GEMINI_API_KEY",
+                         "FB_PAGE_TOKEN", "FB_PAGE_ID", "GROQ_MODEL", "GEMINI_MODEL"):
                 if os.environ.get(name, "").strip():
                     continue
                 try:
