@@ -73,8 +73,10 @@ class Options:
     sub: bool = True              # burn phu de
     sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
     sub_box: bool = True          # phu de chu DEN tren nen TRANG (True) hay chu trang vien den (False)
+    sub_cover: bool = False       # che phu de Trung goc (chay san) bang dai duoi day, dat phu de Viet len
     subtitle_only: bool = False   # CHI them phu de Viet, GIU nguyen tieng/nhac goc (khong long tieng)
     raw_mode: bool = False        # GIU NGUYEN goc: khong STT/dich/long tieng/phu de/hook (chi chinh hinh + overlay)
+    use_ocr: bool = True          # doc phu de Trung CHAY SAN tren hinh (OCR) thay vi nghe am thanh; rong -> tu chuyen sang nghe
     keep_music: bool = False      # giu nhac nen goc (Demucs)
     music_vol: float = 0.55       # am luong nhac nen khi tron
     crop: float = 0.0             # ty le crop moi canh (0.06 = cat 6% vien) de xoa watermark vien
@@ -294,13 +296,33 @@ def transcribe(wav, model_size, lang):
         device = "cpu"
     log(f"  Dang chay tren: {device}")
 
-    segments, _ = model.transcribe(str(wav), language=lang, vad_filter=True, beam_size=5)
+    # word_timestamps: lay moc theo TUNG TU -> phu de hien dung luc nhan vat noi.
+    # VAD nhe tay + nguong no_speech thap -> BAT them cau ngan/nho tieng (do sot it hon).
+    segments, _ = model.transcribe(
+        str(wav), language=lang, beam_size=5, word_timestamps=True,
+        vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=300, threshold=0.35),
+        no_speech_threshold=0.50,
+        condition_on_previous_text=False,
+    )
     out = []
     for s in segments:
         text = s.text.strip()
-        if text:
-            out.append({"start": float(s.start), "end": float(s.end), "text": text})
-            print(f"    [{s.start:6.1f}-{s.end:6.1f}] {text}", flush=True)
+        if not text:
+            continue
+        start, end = float(s.start), float(s.end)
+        words = [w for w in (getattr(s, "words", None) or []) if w.word.strip()]
+        if words:
+            # cat dung tu dau tien -> tu cuoi cung (bo khoang lang Whisper gop vao)
+            start = float(words[0].start)
+            end = float(words[-1].end)
+        # An toan: Whisper doi khi gop ca khoang lang dai vao 1 doan -> phu de hien lau.
+        # Chan do dai hien theo so ky tu (vd cau ngan khong hien toi 40s).
+        max_dur = max(1.5, len(text) * 0.25)
+        if end - start > max_dur:
+            end = start + max_dur
+        out.append({"start": start, "end": end, "text": text})
+        print(f"    [{start:6.1f}-{end:6.1f}] {text}", flush=True)
     log(f"  Tong cong {len(out)} doan thoai.")
     return out
 
@@ -371,14 +393,68 @@ def detect_genders(wav16k, segments, opts):
     return segments
 
 
-# ---------------- Buoc 4: Dich ----------------
-def _gemini_translate_batch(lines, key, model):
-    """Dich 1 lo cau thoai Trung -> Viet bang Gemini (sat nghia, tu nhien, ngan gon).
-    Tra list cung so phan tu, dung thu tu. Loi -> raise."""
-    import time
+# ---------------- LLM dung chung (Groq uu tien -> Gemini) ----------------
+def _groq_complete(prompt, key, model):
+    """Goi Groq (OpenAI-compatible) -> tra text."""
+    # pyrefly: ignore [missing-import]
+    import requests
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={"model": model, "temperature": 0.3,
+              "messages": [{"role": "user", "content": prompt}]},
+        timeout=120,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Groq {r.status_code}: {r.text[:160]}")
+    return r.json()["choices"][0]["message"]["content"] or ""
+
+
+def _gemini_complete(prompt, key, model):
+    """Goi Gemini -> tra text."""
     # pyrefly: ignore [missing-import]
     from google import genai
     client = genai.Client(api_key=key)
+    resp = client.models.generate_content(model=model, contents=prompt)
+    return resp.text or ""
+
+
+def llm_available():
+    return bool(os.environ.get("GROQ_API_KEY", "").strip()
+                or os.environ.get("GEMINI_API_KEY", "").strip())
+
+
+def _llm_text(prompt):
+    """Goi LLM: uu tien Groq (free, thoang), khong duoc thi Gemini. Tra text. Loi het -> raise."""
+    import time
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    gem_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    providers = []
+    if groq_key:
+        providers.append(("Groq", groq_key,
+                          os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"), _groq_complete))
+    if gem_key:
+        providers.append(("Gemini", gem_key,
+                          os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), _gemini_complete))
+    if not providers:
+        raise RuntimeError("Khong co GROQ_API_KEY / GEMINI_API_KEY")
+    last = None
+    for name, key, model, fn in providers:
+        for attempt in range(3):
+            try:
+                return fn(prompt, key, model)
+            except Exception as e:
+                last = e
+                s = str(e)
+                wait = 10 * (attempt + 1) if ("429" in s or "RESOURCE_EXHAUSTED" in s
+                                              or "rate" in s.lower()) else 3 * (attempt + 1)
+                time.sleep(min(wait, 20))
+    raise last
+
+
+def _ai_translate_batch(lines):
+    """Dich 1 lo cau thoai Trung -> Viet bang LLM (sat nghia, tu nhien, ngan gon).
+    Tra list cung so phan tu, dung thu tu. Loi -> raise."""
     numbered = "\n".join(f"[{i+1}] {t}" for i, t in enumerate(lines))
     prompt = (
         "Bạn là dịch giả phụ đề phim/clip Trung Quốc sang tiếng Việt. "
@@ -389,22 +465,12 @@ def _gemini_translate_batch(lines, key, model):
         f"Trả về DUY NHẤT một JSON mảng gồm đúng {len(lines)} chuỗi (bản dịch theo thứ tự), "
         "không kèm giải thích.\n\nCÁC CÂU:\n" + numbered
     )
-    last = None
-    for attempt in range(3):
-        try:
-            resp = client.models.generate_content(model=model, contents=prompt)
-            break
-        except Exception as e:
-            last = e
-            time.sleep(3 * (attempt + 1))
-    else:
-        raise last
-    raw = (resp.text or "").strip()
+    raw = (_llm_text(prompt) or "").strip()
     a, b = raw.find("["), raw.rfind("]")
     arr = json.loads(raw[a:b + 1])
     out = [str(x).strip() for x in arr]
     if len(out) != len(lines):
-        raise RuntimeError(f"Gemini tra ve {len(out)} dong, can {len(lines)}")
+        raise RuntimeError(f"LLM tra ve {len(out)} dong, can {len(lines)}")
     return out
 
 
@@ -413,10 +479,11 @@ def _has_cjk(s):
     return any("一" <= ch <= "鿿" for ch in (s or ""))
 
 
-def translate_segments_ai(segments, key, model, batch=25):
-    """Dich toan bo segment bang Gemini theo lo (giu ngu canh).
+def translate_segments_ai(segments, batch=25):
+    """Dich toan bo segment bang AI (Groq/Gemini) theo lo (giu ngu canh).
     Lo loi -> fallback Google. Cuoi cung QUET LAI cac doan chua dich -> dich lai."""
-    log(f"Buoc 4: Dich Trung -> Viet bang AI Gemini ({model})...")
+    prov = "Groq" if os.environ.get("GROQ_API_KEY", "").strip() else "Gemini"
+    log(f"Buoc 4: Dich Trung -> Viet bang AI ({prov})...")
     # pyrefly: ignore [missing-import]
     from deep_translator import GoogleTranslator
     gt = None
@@ -425,7 +492,7 @@ def translate_segments_ai(segments, key, model, batch=25):
         chunk = segments[start:start + batch]
         lines = [s["text"] for s in chunk]
         try:
-            vis = _gemini_translate_batch(lines, key, model)
+            vis = _ai_translate_batch(lines)
         except Exception as e:
             log(f"  Lo {start//batch+1}/{n_lo} dich AI loi ({str(e)[:50]}) -> Google cho lo nay.")
             if gt is None:
@@ -448,7 +515,7 @@ def translate_segments_ai(segments, key, model, batch=25):
             grp = missed[st:st + 15]
             lines = [segments[i]["text"] for i in grp]
             try:
-                vis = _gemini_translate_batch(lines, key, model)
+                vis = _ai_translate_batch(lines)
             except Exception:
                 vis = None
             if vis and len(vis) == len(grp):
@@ -664,12 +731,8 @@ def _heuristic_seo(text_vi):
     }
 
 
-def _gemini_seo(text_vi, key, model, style="normal"):
-    """Goi Gemini de sinh title/hook/mo ta/hashtag hap dan (tieng Viet)."""
-    import time
-    # pyrefly: ignore [missing-import]
-    from google import genai
-    client = genai.Client(api_key=key)
+def _ai_seo(text_vi, style="normal"):
+    """Goi LLM (Groq/Gemini) de sinh title/hook/mo ta/hashtag hap dan (tieng Viet)."""
     if style == "affiliate":
         prompt = (
             "Bạn là chuyên gia bán hàng affiliate TikTok Shop tiếng Việt. Video sau giới thiệu "
@@ -685,28 +748,15 @@ def _gemini_seo(text_vi, key, model, style="normal"):
             "Bạn là chuyên gia content TikTok/Reels tiếng Việt. Dựa vào nội dung video sau, "
             "hãy tạo gói SEO để video nhiều view. Trả về DUY NHẤT JSON với các khóa: "
             "title (tiêu đề giật tít <=80 ký tự), hook (1 câu mở đầu 3 giây đầu, <=40 ký tự, gây tò mò), "
-            "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt cách nhau bởi dấu cách). "
+            "description (mô tả 1-2 câu), hashtags (8-12 hashtag tiếng Việt, MỖI hashtag BẮT BUỘC bắt đầu bằng dấu #, cách nhau bởi dấu cách). "
             "Không giải thích thêm.\n\nNỘI DUNG:\n" + text_vi[:4000]
         )
-    # Thu lai vai lan vi Gemini hay bao 503/429 tam thoi.
-    # Voi 429 (het quota tam thoi) cho lau hon (free tier RPM thap, thuong reset ~30-60s).
-    last = None
-    for attempt in range(3):
-        try:
-            resp = client.models.generate_content(model=model, contents=prompt)
-            break
-        except Exception as e:
-            last = e
-            wait = 20 * (attempt + 1) if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e) else 3 * (attempt + 1)
-            time.sleep(wait)
-    else:
-        raise last
-    raw = (resp.text or "").strip()
+    raw = (_llm_text(prompt) or "").strip()
     # cat phan JSON
     a, b = raw.find("{"), raw.rfind("}")
     data = json.loads(raw[a:b + 1])
     tags = data.get("hashtags", "")
-    if isinstance(tags, list):   # Gemini doi khi tra mang
+    if isinstance(tags, list):   # doi khi tra mang
         tags = " ".join(str(t) for t in tags)
     return {
         "title": str(data.get("title", "")).strip(),
@@ -723,16 +773,15 @@ def generate_seo(segments, name, opts):
     text_vi = " ".join(s.get("vi", "") for s in segments).strip()
     data = None
     if opts.seo_ai:
-        key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not key:
-            log("    Chua co GEMINI_API_KEY -> KHONG xuat goi SEO.")
+        if not llm_available():
+            log("    Chua co GROQ_API_KEY / GEMINI_API_KEY -> KHONG xuat goi SEO.")
             return None
-        model = opts.gemini_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        prov = "Groq" if os.environ.get("GROQ_API_KEY", "").strip() else "Gemini"
         try:
-            data = _gemini_seo(text_vi, key, model, opts.seo_style)
-            log(f"    Da dung Gemini ({model}, kieu={opts.seo_style}).")
+            data = _ai_seo(text_vi, opts.seo_style)
+            log(f"    Da dung AI {prov} (kieu={opts.seo_style}).")
         except Exception as e:
-            log(f"    Gemini loi ({e}) -> KHONG xuat goi SEO.")
+            log(f"    AI SEO loi ({e}) -> KHONG xuat goi SEO.")
             return None
     else:
         data = _heuristic_seo(text_vi)
@@ -794,6 +843,10 @@ def build_video_filter(video, srt_name, opts):
                 parts.append(f"delogo=x={int(x)}:y={int(y)}:w={int(ww)}:h={int(hh)}")
             except Exception:
                 log(f"  o delogo '{box}' sai dinh dang (can x:y:w:h), bo qua.")
+    # 5b. Che phu de Trung goc: dai mau phu kin vung day (noi chu Trung chay san)
+    if opts.sub_cover:
+        # dai cao ~16% tu day; chu Trung thuong nam o day -> bi che kin
+        parts.append("drawbox=x=0:y=ih*0.84:w=iw:h=ih*0.16:color=black:t=fill")
     # 6. Phu de (cuoi cung)
     if opts.sub and srt_name:
         fs = max(6, int(opts.sub_size))
@@ -1036,8 +1089,23 @@ def process_one(url, name, opts: Options):
         log(f"XONG! Video tai: {out_path}")
         return out_path
 
-    wav = extract_audio(video, workdir)
-    segments = transcribe(wav, opts.model, opts.lang)
+    # Lay phu de: uu tien OCR (doc chu Trung tren hinh) -> bat 100% cau, timing chuan.
+    # Khong co chu (OCR rong) -> tu chuyen sang nghe am thanh (Whisper).
+    wav = None
+    segments = None
+    if opts.use_ocr:
+        try:
+            import ocr_sub
+            segments = ocr_sub.extract_subs_ocr(video)
+        except Exception as e:
+            log(f"  OCR loi ({str(e)[:60]}) -> chuyen sang nghe am thanh.")
+            segments = None
+        if not segments or len(segments) < 2:
+            log("  OCR khong thay chu phu de -> chuyen sang nghe am thanh (Whisper).")
+            segments = None
+    if segments is None:
+        wav = extract_audio(video, workdir)
+        segments = transcribe(wav, opts.model, opts.lang)
     if not segments:
         # Video chi co nhac / khong loi thoai (hay gap o video affiliate):
         # VAN xuat duoc -> giu nguyen am thanh goc, bo phu de & long tieng,
@@ -1053,12 +1121,12 @@ def process_one(url, name, opts: Options):
         log(f"XONG! Video tai: {out_path}")
         return out_path
     if opts.auto_gender and not opts.subtitle_only:
+        if wav is None:
+            wav = extract_audio(video, workdir)
         detect_genders(wav, segments, opts)
-    # Dich: uu tien AI Gemini (sat nghia hon) neu co key; khong thi Google Translate
-    _gkey = os.environ.get("GEMINI_API_KEY", "").strip()
-    if opts.translate_ai and _gkey:
-        _gmodel = opts.gemini_model or os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-        segments = translate_segments_ai(segments, _gkey, _gmodel)
+    # Dich: uu tien AI (Groq/Gemini) cho sat nghia; khong co key -> Google Translate
+    if opts.translate_ai and llm_available():
+        segments = translate_segments_ai(segments)
     else:
         segments = translate_segments(segments)
 
@@ -1127,6 +1195,8 @@ def main():
                     help="Chi them phu de Viet, giu nguyen tieng/nhac goc (khong long tieng)")
     ap.add_argument("--raw", action="store_true",
                     help="Giu nguyen goc: khong STT/dich/long tieng/phu de/hook, giu am thanh goc")
+    ap.add_argument("--no-ocr", action="store_true",
+                    help="Khong doc chu tren hinh (OCR); dich theo am thanh (Whisper). Dung khi video KHONG co phu de chay san")
     ap.add_argument("--crf", type=int, default=23,
                     help="Muc nen x264 (18-28): nho=net+nang, lon=nhe+giam net. 23 can bang")
     ap.add_argument("--preset", default="fast",
@@ -1188,7 +1258,7 @@ def main():
         model=args.model, lang=args.lang, voice=args.voice,
         rate=args.rate, pitch=args.pitch,
         auto_gender=args.auto_gender, sub_size=args.sub_size,
-        subtitle_only=args.subtitle_only, raw_mode=args.raw,
+        subtitle_only=args.subtitle_only, raw_mode=args.raw, use_ocr=not args.no_ocr,
         crf=args.crf, preset=args.preset, audio_kbps=args.audio_kbps,
         clean_work=not args.keep_work,
         trim_silence=args.trim_silence, hook=args.hook, auto_hook=args.auto_hook,

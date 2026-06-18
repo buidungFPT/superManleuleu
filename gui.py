@@ -56,14 +56,16 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
          seo_style="normal", brand="", promo="", subtitle_only=False,
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
-         raw_mode=False, crf=23, translate_ai=True, sub_box=True):
+         raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
+         use_ocr=True):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
         model=model, voice=voice,
         rate=f"{int(rate_pct):+d}%", pitch=f"{int(pitch_hz):+d}Hz",
         auto_gender=auto_gender, sub=sub, sub_size=int(sub_size), sub_box=sub_box,
-        subtitle_only=subtitle_only, keep_music=keep_music,
+        sub_cover=sub_cover,
+        subtitle_only=subtitle_only, use_ocr=use_ocr, keep_music=keep_music,
         music_vol=float(music_vol), crop=float(crop), delogo=delogo.strip(),
         scale=scale, fps=int(fps), grade=grade, mirror=mirror,
         speed=float(speed), normalize_audio=normalize,
@@ -288,6 +290,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     sub = gr.Checkbox(value=True, label="Burn phụ đề Việt")
                     sub_size = gr.Slider(8, 28, value=12, step=1, label="Cỡ chữ phụ đề (nhỏ ~ 10-12)")
                 sub_box = gr.Checkbox(value=True, label="⬜ Phụ đề chữ ĐEN nền TRẮNG (bỏ tick = chữ trắng viền đen)")
+                sub_cover = gr.Checkbox(value=False, label="🚫 Che phụ đề Trung gốc (dải đen che chữ Trung cháy sẵn ở đáy, đặt phụ đề Việt lên)")
+                use_ocr = gr.Checkbox(value=True, label="📖 Dịch theo CHỮ trên video (OCR) — bắt đúng phụ đề Trung cháy sẵn. BỎ TICK nếu video KHÔNG có chữ → dịch theo âm thanh")
                 subtitle_only = gr.Checkbox(value=False, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
                 raw_mode = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
                 keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn) — chỉ khi CÓ lồng tiếng")
@@ -330,17 +334,17 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     with gr.Row():
                         seo = gr.Checkbox(value=True, label="Tạo gói SEO (hiện bên phải để copy)")
                         seo_file = gr.Checkbox(value=False, label="Lưu thành file (ngoài hiển thị)")
-                    seo_ai = gr.Checkbox(value=True, label="Dùng AI Gemini (cần GEMINI_API_KEY; không có/lỗi key → không tạo)")
+                    seo_ai = gr.Checkbox(value=True, label="Dùng AI tạo SEO (Groq/Gemini; không có/lỗi key → không tạo)")
                     translate_ai_cb = gr.Checkbox(value=True,
-                        label="🌐 Dịch bằng AI Gemini (SÁT NGHĨA, tự nhiên hơn Google — cần GEMINI_API_KEY)")
+                        label="🌐 Dịch bằng AI (SÁT NGHĨA hơn Google — ưu tiên Groq, rồi Gemini)")
                     gemini_model = gr.Textbox(label="Model Gemini (để trống = gemini-2.5-flash)", value="")
                     gr.Markdown("*Chưa có GEMINI_API_KEY thì không tạo SEO. Lấy key tại aistudio.google.com.*")
 
                 with gr.Accordion("🟨 Banner kiểu 'review phim' (cho video NGANG 16:9)", open=False):
                     gr.Markdown("*Chèn 2 thanh vàng trên/dưới như ảnh review phim. Cả 2 đều TÙY CHỌN — không tick thì không hiện.*")
                     banner = gr.Checkbox(value=False, label="Bật banner 2 thanh trên/dưới")
-                    banner_title = gr.Textbox(label="Chữ thanh TRÊN — title giật tít (để trống + bật AI SEO → tự lấy title)", value="")
-                    banner_label = gr.Textbox(label="Chữ thanh DƯỚI — nhãn kênh cố định (vd: REVIEW PHIM HAY 2025)", value="")
+                    banner_title = gr.Textbox(label="Chữ thanh TRÊN — title giật tít (để trống + bật AI SEO → tự lấy title)", value="", visible=False)
+                    banner_label = gr.Textbox(label="Chữ thanh DƯỚI — nhãn kênh cố định (sửa được)", value="Mỗi Ngày Một Chuyện", visible=False)
 
                 run_btn = gr.Button("▶ Chạy", variant="primary")
             with gr.Column(scale=1):
@@ -466,7 +470,16 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     preview_btn.click(_preview_voice, inputs=[voice, rate_pct, pitch_hz], outputs=[preview_audio])
     a_preview_btn.click(_preview_voice, inputs=[a_voice, gr.State(0), gr.State(0)], outputs=[a_preview_audio])
 
+    # Banner: chi hien 2 o chu khi tick "Bat banner"
+    banner.change(lambda v: (gr.update(visible=v), gr.update(visible=v)),
+                  inputs=[banner], outputs=[banner_title, banner_label])
+
+    # Nut Chay: bam -> cuon len dau + hien loading tren nut, chay xong -> tra lai nut
     run_btn.click(
+        lambda: gr.update(value="⏳ Đang chạy...", interactive=False),
+        outputs=[run_btn],
+        js="() => window.scrollTo({top: 0, behavior: 'smooth'})",
+    ).then(
         _run,
         inputs=[url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                 keep_music, music_vol, crop, delogo, batch, unique, aspect, quality, fps,
@@ -474,8 +487,11 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
                 gr.State("normal"), gr.State(""), gr.State(""), subtitle_only,
                 hook_secs, banner, banner_title, banner_label, raw_mode, crf,
-                translate_ai_cb, sub_box],
+                translate_ai_cb, sub_box, sub_cover, use_ocr],
         outputs=[out_video, out_files, out_seo, out_log],
+    ).then(
+        lambda: gr.update(value="▶ Chạy", interactive=True),
+        outputs=[run_btn],
     )
 
     # Affiliate: nhieu thiet lap bat san qua gr.State, chi lo cac o quan trong
@@ -489,7 +505,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 gr.State(True), gr.State(False), gr.State(True), gr.State(""),
                 gr.State("affiliate"), a_brand, a_promo, a_sub_only,
                 gr.State(3.0), gr.State(False), gr.State(""), gr.State(""),
-                a_raw, gr.State(23)],
+                a_raw, gr.State(23), gr.State(True), gr.State(True),
+                gr.State(False), gr.State(False)],
         outputs=[a_video, a_files, a_seo, a_log],
     )
 
