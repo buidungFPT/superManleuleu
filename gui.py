@@ -15,6 +15,31 @@ import traceback
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 
+
+def _load_user_keys():
+    """Nap key tu User environment (HKCU\\Environment) vao tien trinh neu con thieu.
+    Tranh loi 'Chua co GROQ/GEMINI key' khi GUI duoc khoi dong tu shell mo truoc khi set key."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            for name in ("GROQ_API_KEY", "GEMINI_API_KEY", "FB_PAGE_TOKEN", "FB_PAGE_ID",
+                         "GROQ_MODEL", "GEMINI_MODEL"):
+                if os.environ.get(name, "").strip():
+                    continue
+                try:
+                    val, _ = winreg.QueryValueEx(k, name)
+                    if val and str(val).strip():
+                        os.environ[name] = str(val)
+                except FileNotFoundError:
+                    pass
+    except Exception:
+        pass
+
+
+_load_user_keys()
+
 # pyrefly: ignore [missing-import]
 import gradio as gr
 
@@ -57,7 +82,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          seo_style="normal", brand="", promo="", subtitle_only=False,
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
          raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
-         use_ocr=True):
+         use_ocr=True, ocr_region=0.60):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -77,6 +102,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         banner=banner, banner_title=banner_title.strip(),
         banner_label=banner_label.strip(),
         raw_mode=raw_mode, crf=int(crf), translate_ai=translate_ai,
+        ocr_region=float(ocr_region),
     )
     if unique:
         apply_unique_preset(opts)
@@ -91,7 +117,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         if out:
             state["video"] = str(out)
             state["files"].append(str(out))
-            txt = WORK / nm / "seo.txt"
+            txt = OUTPUT / f"{nm}.seo.txt"
             if txt.exists():
                 state["seo"] = txt.read_text(encoding="utf-8")
 
@@ -145,13 +171,48 @@ def _refresh_videos():
 
 
 def _load_caption(video_path):
-    """Tu lay caption tu goi SEO (work/<ten>/seo.txt) cua video da chon."""
+    """Tu lay caption tu goi SEO (output/<ten>.seo.txt) cua video da chon."""
     if not video_path:
         return ""
-    seo = WORK / Path(video_path).stem / "seo.txt"
+    seo = OUTPUT / f"{Path(video_path).stem}.seo.txt"
     if seo.exists():
         return seo.read_text(encoding="utf-8")
     return ""
+
+
+def _dir_size_mb(d):
+    try:
+        total = sum(f.stat().st_size for f in Path(d).rglob("*") if f.is_file())
+        return round(total / (1024 * 1024), 2)
+    except Exception:
+        return 0.0
+
+
+def _clear_disk(clear_output=True):
+    """Xoa sach work/ (va output/ neu chon). Tra ve thong bao ket qua."""
+    import shutil
+    targets = [WORK]
+    if clear_output:
+        targets.append(OUTPUT)
+    lines = []
+    for d in targets:
+        if not Path(d).exists():
+            continue
+        before = _dir_size_mb(d)
+        n = 0
+        for item in Path(d).iterdir():
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    item.unlink()
+                n += 1
+            except Exception:
+                pass
+        lines.append(f"- `{Path(d).name}/`: xóa {n} mục, giải phóng ~{before} MB")
+    Path(WORK).mkdir(exist_ok=True)
+    Path(OUTPUT).mkdir(exist_ok=True)
+    return "### ✅ Đã dọn dẹp xong\n" + "\n".join(lines)
 
 
 def _check_fb(page_id, token):
@@ -292,6 +353,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 sub_box = gr.Checkbox(value=True, label="⬜ Phụ đề chữ ĐEN nền TRẮNG (bỏ tick = chữ trắng viền đen)")
                 sub_cover = gr.Checkbox(value=False, label="🚫 Che phụ đề Trung gốc (dải đen che chữ Trung cháy sẵn ở đáy, đặt phụ đề Việt lên)")
                 use_ocr = gr.Checkbox(value=True, label="📖 Dịch theo CHỮ trên video (OCR) — bắt đúng phụ đề Trung cháy sẵn. BỎ TICK nếu video KHÔNG có chữ → dịch theo âm thanh")
+                ocr_region = gr.Slider(0.30, 0.80, value=0.60, step=0.02,
+                    label="↕️ Vùng quét chữ OCR (kéo TRÁI = quét rộng/cả màn hình nếu chữ nằm CAO; PHẢI = chỉ quét đáy)",
+                    info="Mặc định 0.60 = quét 40% dưới. Chữ nằm cao như video phỏng vấn → kéo về 0.40–0.45. Luôn chỉ lấy dòng chữ THẤP NHẤT nên không lo đọc nhầm chữ trên cao.")
                 subtitle_only = gr.Checkbox(value=False, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
                 raw_mode = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
                 keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn) — chỉ khi CÓ lồng tiếng")
@@ -353,6 +417,19 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 gr.Markdown("*File cũng được lưu sẵn trong thư mục `output\\` của tool.*")
                 out_seo = gr.Textbox(label="📋 Gói SEO (copy khi đăng)", lines=8, max_lines=12)
                 out_log = gr.Textbox(label="Nhật ký", lines=12, max_lines=12)
+
+                # --- Don dep o dia (bam sau khi da tai video ve) ---
+                gr.Markdown("---")
+                clear_output_cb = gr.Checkbox(value=True,
+                    label="Xóa luôn cả video trong output/ (bỏ tick nếu chỉ muốn dọn file tạm work/)")
+                clear_btn = gr.Button("🧹 Dọn dẹp ổ đĩa")
+                # Hop xac nhan (modal): an san, bam Don dep moi hien
+                with gr.Group(visible=False) as confirm_box:
+                    gr.Markdown("### ⚠️ Xác nhận xóa\nThao tác này **xóa vĩnh viễn** file đã chọn, không khôi phục được.\nBạn đã tải video về máy chưa?")
+                    with gr.Row():
+                        confirm_yes = gr.Button("✅ Xác nhận xóa", variant="stop")
+                        confirm_no = gr.Button("Hủy")
+                clear_status = gr.Markdown("")
 
         # =================== TAB 2: AFFILIATE ===================
         with gr.Tab("🛒 Affiliate (bán hàng)"):
@@ -470,6 +547,13 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     preview_btn.click(_preview_voice, inputs=[voice, rate_pct, pitch_hz], outputs=[preview_audio])
     a_preview_btn.click(_preview_voice, inputs=[a_voice, gr.State(0), gr.State(0)], outputs=[a_preview_audio])
 
+    # Don dep o dia: bam Don dep -> hien hop xac nhan; Huy -> an; Xac nhan -> xoa
+    clear_btn.click(lambda: (gr.update(visible=True), ""),
+                    outputs=[confirm_box, clear_status])
+    confirm_no.click(lambda: gr.update(visible=False), outputs=[confirm_box])
+    confirm_yes.click(_clear_disk, inputs=[clear_output_cb], outputs=[clear_status]).then(
+        lambda: gr.update(visible=False), outputs=[confirm_box])
+
     # Banner: chi hien 2 o chu khi tick "Bat banner"
     banner.change(lambda v: (gr.update(visible=v), gr.update(visible=v)),
                   inputs=[banner], outputs=[banner_title, banner_label])
@@ -487,7 +571,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
                 gr.State("normal"), gr.State(""), gr.State(""), subtitle_only,
                 hook_secs, banner, banner_title, banner_label, raw_mode, crf,
-                translate_ai_cb, sub_box, sub_cover, use_ocr],
+                translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region],
         outputs=[out_video, out_files, out_seo, out_log],
     ).then(
         lambda: gr.update(value="▶ Chạy", interactive=True),

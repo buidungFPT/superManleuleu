@@ -88,7 +88,7 @@ def _join_line(res, min_conf):
     return "".join(t.strip() for _, t, _ in items)
 
 
-def extract_subs_ocr(video, workdir=None, region_top=0.78, sample_fps=2.0, min_conf=0.55):
+def extract_subs_ocr(video, workdir=None, region_top=0.60, sample_fps=2.0, min_conf=0.55):
     """Doc phu de chay san o vung DAY video. Tra segments [{start,end,text}]."""
     R.log("Buoc 3 (OCR): Doc chu Trung chay san tren video...")
     # pyrefly: ignore [missing-import]

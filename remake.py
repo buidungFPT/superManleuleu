@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -77,6 +78,7 @@ class Options:
     subtitle_only: bool = False   # CHI them phu de Viet, GIU nguyen tieng/nhac goc (khong long tieng)
     raw_mode: bool = False        # GIU NGUYEN goc: khong STT/dich/long tieng/phu de/hook (chi chinh hinh + overlay)
     use_ocr: bool = True          # doc phu de Trung CHAY SAN tren hinh (OCR) thay vi nghe am thanh; rong -> tu chuyen sang nghe
+    ocr_region: float = 0.60      # vung quet chu tu day len: 0.60 = quet 40% duoi; ha thap -> quet rong hon (chu nam cao). Luon chi giu cum chu THAP NHAT
     keep_music: bool = False      # giu nhac nen goc (Demucs)
     music_vol: float = 0.55       # am luong nhac nen khi tron
     crop: float = 0.0             # ty le crop moi canh (0.06 = cat 6% vien) de xoa watermark vien
@@ -92,7 +94,7 @@ class Options:
     crf: int = 23                 # muc nen x264: thap=net+nang, cao=nhe+giam net. 23 = can bang dep/nhe
     preset: str = "fast"          # toc do encode: slow=file nho hon, fast=nhanh hon. "fast" can bang
     audio_kbps: int = 128         # bitrate audio (128k du tot, nhe hon 160k)
-    clean_work: bool = True       # xoa file tam trong work/<name> sau khi xuat xong (giu seo.txt)
+    clean_work: bool = True       # xoa SACH work/<name> sau khi xuat xong (SEO da luu rieng ra output/<name>.seo.txt)
     # --- Tang tuong tac / SEO ---
     trim_silence: bool = False    # cat khoang lang dau video -> vao thang noi dung
     hook: str = ""                # chu hook chen 3s dau (de trong = khong)
@@ -454,23 +456,46 @@ def _llm_text(prompt):
 
 def _ai_translate_batch(lines):
     """Dich 1 lo cau thoai Trung -> Viet bang LLM (sat nghia, tu nhien, ngan gon).
-    Tra list cung so phan tu, dung thu tu. Loi -> raise."""
+    Tra list CUNG SO phan tu, dung thu tu; cau nao LLM khong tra -> None (de caller Google rieng).
+    Parse theo so [n] nen lech dong KHONG lam hong ca lo. Loi mang/API -> raise."""
     numbered = "\n".join(f"[{i+1}] {t}" for i, t in enumerate(lines))
     prompt = (
         "Bạn là dịch giả phụ đề phim/clip Trung Quốc sang tiếng Việt. "
         "Dịch các câu thoại sau sang tiếng Việt sao cho:\n"
         "- SÁT NGHĨA, đúng ngữ cảnh hội thoại (các câu liền mạch với nhau).\n"
         "- TỰ NHIÊN như người Việt nói, NGẮN GỌN (để lồng tiếng/phụ đề), không lan man, không thêm ý.\n"
-        "- Giữ ĐÚNG số dòng và thứ tự; mỗi dòng dịch độc lập 1 câu.\n"
-        f"Trả về DUY NHẤT một JSON mảng gồm đúng {len(lines)} chuỗi (bản dịch theo thứ tự), "
-        "không kèm giải thích.\n\nCÁC CÂU:\n" + numbered
+        "- Mỗi câu dịch độc lập, GIỮ NGUYÊN số thứ tự ở đầu.\n"
+        f"Trả về ĐÚNG {len(lines)} dòng, MỖI DÒNG theo định dạng: [số] bản dịch\n"
+        "KHÔNG thêm giải thích, KHÔNG gộp dòng, KHÔNG bỏ dòng.\n\nCÁC CÂU:\n" + numbered
     )
     raw = (_llm_text(prompt) or "").strip()
-    a, b = raw.find("["), raw.rfind("]")
-    arr = json.loads(raw[a:b + 1])
-    out = [str(x).strip() for x in arr]
-    if len(out) != len(lines):
-        raise RuntimeError(f"LLM tra ve {len(out)} dong, can {len(lines)}")
+    out = [None] * len(lines)
+
+    # Cach 1: parse theo so thu tu [n] tung dong (ben vung nhat voi lech dong)
+    n_hit = 0
+    for m in re.finditer(r"\[(\d+)\]\s*(.+?)(?=\n\s*\[\d+\]|\Z)", raw, re.S):
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < len(lines):
+            txt = m.group(2).strip().strip('"').strip()
+            if txt and out[idx] is None:
+                out[idx] = txt
+                n_hit += 1
+
+    # Cach 2 (du phong): neu khong bat duoc gi theo [n], thu JSON mang dung thu tu
+    if n_hit == 0:
+        a, b = raw.find("["), raw.rfind("]")
+        if a != -1 and b > a:
+            try:
+                arr = json.loads(raw[a:b + 1])
+                for i, x in enumerate(arr):
+                    if i < len(lines):
+                        out[i] = str(x).strip()
+                n_hit = sum(1 for v in out if v)
+            except Exception:
+                pass
+
+    if n_hit == 0:
+        raise RuntimeError("LLM khong tra ve dong nao doc duoc")
     return out
 
 
@@ -495,14 +520,19 @@ def translate_segments_ai(segments, batch=25):
             vis = _ai_translate_batch(lines)
         except Exception as e:
             log(f"  Lo {start//batch+1}/{n_lo} dich AI loi ({str(e)[:50]}) -> Google cho lo nay.")
+            vis = [None] * len(lines)
+        # Cau nao AI bo sot (None) -> Google RIENG cau do, KHONG bo ca lo
+        n_miss = sum(1 for v in vis if not v)
+        if n_miss:
+            log(f"  Lo {start//batch+1}/{n_lo}: AI sot {n_miss}/{len(lines)} cau -> Google bu rieng.")
             if gt is None:
                 gt = GoogleTranslator(source="zh-CN", target="vi")
-            vis = []
-            for t in lines:
-                try:
-                    vis.append(gt.translate(t) or t)
-                except Exception:
-                    vis.append(t)
+            for k, v in enumerate(vis):
+                if not v:
+                    try:
+                        vis[k] = gt.translate(lines[k]) or lines[k]
+                    except Exception:
+                        vis[k] = lines[k]
         for s, vi in zip(chunk, vis):
             s["vi"] = vi
             print(f"    {s['text']}  =>  {vi}", flush=True)
@@ -520,7 +550,8 @@ def translate_segments_ai(segments, batch=25):
                 vis = None
             if vis and len(vis) == len(grp):
                 for i, vi in zip(grp, vis):
-                    segments[i]["vi"] = vi
+                    if vi:  # bo qua cau AI van bo sot -> de Google lo sau bat
+                        segments[i]["vi"] = vi
         # con sot -> Google tung cau
         still = [i for i in missed if not segments[i].get("vi") or _has_cjk(segments[i]["vi"])]
         if still:
@@ -793,10 +824,11 @@ def generate_seo(segments, name, opts):
         f"HASHTAG:\n{data['hashtags']}\n"
     )
     data["formatted"] = formatted
-    # Luon ghi vao thu muc work de giao dien doc & hien thi (khong phai file output)
-    (WORK / name).mkdir(parents=True, exist_ok=True)
-    (WORK / name / "seo.txt").write_text(formatted, encoding="utf-8")
-    # Chi luu ra file output khi nguoi dung that su muon
+    # Luu SEO ra CANH video trong output/ (ben vung sau khi don sach work/):
+    # GUI doc file nay de hien goi SEO + tu dien caption khi dang FB.
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    (OUTPUT / f"{name}.seo.txt").write_text(formatted, encoding="utf-8")
+    # Chi luu them ban .txt khi nguoi dung that su muon
     if opts.seo_file:
         out = OUTPUT / f"{name}.txt"
         out.write_text(formatted, encoding="utf-8")
@@ -1047,23 +1079,17 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
         post_process(target, out_path, opts, trim_start)
 
 
-def _cleanup_work(workdir, keep=("seo.txt", "sub.srt", "transcript.json")):
-    """Xoa file tam trong work/<name> sau khi xuat video thanh cong.
-    Giu lai seo.txt (GUI doc) + sub.srt/transcript.json (de viet/tao lai SEO khi can)."""
+def _cleanup_work(workdir, keep=()):
+    """Xoa SACH toan bo thu muc work/<name> sau khi xuat video thanh cong.
+    SEO da duoc luu rieng ra output/<name>.seo.txt nen khong can giu gi trong work."""
     import shutil
     if not workdir.exists():
         return
-    for item in list(workdir.iterdir()):
-        if item.name in keep:
-            continue
-        try:
-            if item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
-            else:
-                item.unlink()
-        except Exception:
-            pass
-    log(f"  Da don file tam trong work/{workdir.name} (giu lai SEO).")
+    try:
+        shutil.rmtree(workdir, ignore_errors=True)
+    except Exception:
+        pass
+    log(f"  Da xoa sach work/{workdir.name}.")
 
 
 # ---------------- Pipeline cho 1 video ----------------
@@ -1096,7 +1122,7 @@ def process_one(url, name, opts: Options):
     if opts.use_ocr:
         try:
             import ocr_sub
-            segments = ocr_sub.extract_subs_ocr(video)
+            segments = ocr_sub.extract_subs_ocr(video, region_top=opts.ocr_region)
         except Exception as e:
             log(f"  OCR loi ({str(e)[:60]}) -> chuyen sang nghe am thanh.")
             segments = None
@@ -1197,6 +1223,8 @@ def main():
                     help="Giu nguyen goc: khong STT/dich/long tieng/phu de/hook, giu am thanh goc")
     ap.add_argument("--no-ocr", action="store_true",
                     help="Khong doc chu tren hinh (OCR); dich theo am thanh (Whisper). Dung khi video KHONG co phu de chay san")
+    ap.add_argument("--ocr-region", type=float, default=0.60,
+                    help="Vung quet chu OCR tu tren xuong (0.60 = quet 40%% duoi). Ha thap (0.40) neu chu nam cao")
     ap.add_argument("--crf", type=int, default=23,
                     help="Muc nen x264 (18-28): nho=net+nang, lon=nhe+giam net. 23 can bang")
     ap.add_argument("--preset", default="fast",
@@ -1272,6 +1300,7 @@ def main():
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,
         speed=args.speed, normalize_audio=not args.no_normalize,
+        ocr_region=args.ocr_region,
     )
 
     if args.unique:
