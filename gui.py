@@ -9,6 +9,7 @@ Roi mo trinh duyet tai dia chi hien ra (mac dinh http://127.0.0.1:7860).
 import asyncio
 import io
 import os
+import re
 import threading
 import time
 import traceback
@@ -62,6 +63,60 @@ QUALITIES = [
     ("2160p (4K)", 2160),
 ]
 
+# Moc nhan dien buoc trong log -> % tien trinh (uoc luong). Buoc sau co % cao hon.
+_STEP_MARKERS = [
+    ("Buoc 1", 0.05, "Tải video"),
+    ("Tai video", 0.05, "Tải video"),
+    ("Buoc 3", 0.20, "Đọc phụ đề (OCR/Whisper)"),
+    ("OCR", 0.22, "OCR đọc chữ trên video"),
+    ("Whisper", 0.25, "Nhận dạng giọng nói"),
+    ("Buoc 4", 0.42, "Dịch sang tiếng Việt"),
+    ("Dich Trung", 0.42, "Dịch sang tiếng Việt"),
+    ("Da dung AI", 0.55, "Dịch xong"),
+    ("Buoc 5", 0.60, "Lồng tiếng (TTS)"),
+    ("Tao goi SEO", 0.68, "Tạo gói SEO"),
+    ("Che do chi phu de", 0.72, "Chế độ chỉ phụ đề"),
+    ("Buoc 6", 0.75, "Tách nhạc nền"),
+    ("Tach nhac", 0.75, "Tách nhạc nền"),
+    ("Buoc 8", 0.85, "Ghép video + tối ưu"),
+    ("Ghep video", 0.85, "Ghép video + tối ưu"),
+    ("XONG", 1.0, "Hoàn tất"),
+]
+
+
+def _estimate_progress(text):
+    """Tu log -> (san 0..1, tran 0..1, mo ta buoc). San = % buoc hien tai,
+    tran = % buoc KE TIEP (de % bo dan len giua 2 buoc cho 'chay' muot)."""
+    frac, desc = 0.02, "Bắt đầu..."
+    for marker, f, d in _STEP_MARKERS:
+        if f >= frac and marker in text:
+            frac, desc = f, d
+    # TTS: bat moc "TTS doan i/N" cho min hon
+    last_tts = None
+    for last_tts in re.finditer(r"TTS doan (\d+)/(\d+)", text):
+        pass
+    if last_tts:
+        i, n = int(last_tts.group(1)), int(last_tts.group(2))
+        if n > 0:
+            frac = max(frac, 0.60 + 0.12 * (i / n))
+            desc = f"Lồng tiếng {i}/{n}"
+    # Tran = moc ke tiep cao hon san (de % bo len trong khi cho buoc xong)
+    fracs = sorted(set(f for _, f, _ in _STEP_MARKERS))
+    ceil = next((f for f in fracs if f > frac + 1e-6), 1.0)
+    # Nhieu video: quy ve tien trinh TONG theo "VIDEO idx/total"
+    last_v = None
+    for last_v in re.finditer(r"VIDEO (\d+)/(\d+)", text):
+        pass
+    if last_v:
+        idx, tot = int(last_v.group(1)), int(last_v.group(2))
+        if tot > 0:
+            frac = (idx - 1 + frac) / tot
+            ceil = (idx - 1 + ceil) / tot
+            desc = f"Video {idx}/{tot} — {desc}"
+    frac = min(max(frac, 0.02), 0.99)
+    ceil = min(max(ceil, frac + 0.01), 0.99)
+    return frac, ceil, desc
+
 
 def _preview_voice(voice, rate_pct, pitch_hz):
     """Tao 1 mau giong ngan de nghe thu (ap ca toc do + cao do dang chon)."""
@@ -82,7 +137,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          seo_style="normal", brand="", promo="", subtitle_only=False,
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
          raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
-         use_ocr=True, ocr_region=0.60):
+         use_ocr=True, ocr_region=0.60, progress=gr.Progress()):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -149,11 +204,21 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
     # Chay trong luong nen, vua chay vua day log ra giao dien (tien trinh truc tiep)
     t = threading.Thread(target=worker, daemon=True)
     t.start()
+    progress(0.0, desc="Bắt đầu...")
+    shown = 0.02
     while t.is_alive():
         # chi cap nhat nhat ky trong khi chay (video/seo ra o cuoi)
-        yield gr.update(), gr.update(), gr.update(), buf.getvalue()
+        cur = buf.getvalue()
+        floor, ceil, desc = _estimate_progress(cur)
+        # % luon nhich dan: keo 'shown' len it nhat bang san, roi bo tu tu ve tran
+        shown = max(shown, floor)
+        shown = min(shown + (ceil - shown) * 0.10 + 0.002, ceil - 0.003)
+        shown = max(shown, floor)
+        progress(shown, desc=f"{int(shown*100)}% — {desc}")
+        yield gr.update(), gr.update(), gr.update(), cur
         time.sleep(0.7)
     t.join()
+    progress(1.0, desc="Hoàn tất ✅")
     # (video xem truoc, danh sach file tai, goi SEO, nhat ky)
     yield state["video"], state["files"], state["seo"], buf.getvalue()
 
@@ -356,7 +421,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 ocr_region = gr.Slider(0.30, 0.80, value=0.60, step=0.02,
                     label="↕️ Vùng quét chữ OCR (kéo TRÁI = quét rộng/cả màn hình nếu chữ nằm CAO; PHẢI = chỉ quét đáy)",
                     info="Mặc định 0.60 = quét 40% dưới. Chữ nằm cao như video phỏng vấn → kéo về 0.40–0.45. Luôn chỉ lấy dòng chữ THẤP NHẤT nên không lo đọc nhầm chữ trên cao.")
-                subtitle_only = gr.Checkbox(value=False, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
+                subtitle_only = gr.Checkbox(value=True, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
                 raw_mode = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
                 keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn) — chỉ khi CÓ lồng tiếng")
                 music_vol = gr.Slider(0.0, 1.0, value=0.55, step=0.05, label="Âm lượng nhạc nền")
@@ -367,9 +432,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
 
                 with gr.Accordion("📐 Khung hình & độ nét", open=True):
                     with gr.Row():
-                        aspect = gr.Dropdown(["", "9:16", "16:9", "1:1"], value="9:16",
+                        aspect = gr.Dropdown(["", "9:16", "16:9", "1:1"], value="16:9",
                                              label="Tỉ lệ khung (9:16 dọc cho Reels/TikTok, 16:9 ngang, 1:1 vuông)")
-                        quality = gr.Dropdown(choices=QUALITIES, value=1080, label="Độ nét")
+                        quality = gr.Dropdown(choices=QUALITIES, value=2160, label="Độ nét")
                     crf = gr.Dropdown(
                         choices=[("Cân bằng — nhẹ & nét (khuyên dùng)", 23),
                                  ("Nét tối đa — file to", 19),
@@ -383,7 +448,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                         fps = gr.Number(value=0, precision=0, label="FPS (0 = giữ nguyên / theo gói)")
                         speed = gr.Slider(0.8, 1.5, value=1.0, step=0.01, label="Tốc độ VIDEO (1.0 = giữ / theo gói)")
                     with gr.Row():
-                        grade = gr.Checkbox(value=False, label="Chỉnh màu + làm nét")
+                        grade = gr.Checkbox(value=True, label="Chỉnh màu + làm nét")
                         mirror = gr.Checkbox(value=False, label="Lật ngang (đổi fingerprint mạnh; coi chừng chữ bị ngược)")
                     normalize = gr.Checkbox(value=True, label="Chuẩn hóa âm lượng (loudnorm)")
 
@@ -406,9 +471,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
 
                 with gr.Accordion("🟨 Banner kiểu 'review phim' (cho video NGANG 16:9)", open=False):
                     gr.Markdown("*Chèn 2 thanh vàng trên/dưới như ảnh review phim. Cả 2 đều TÙY CHỌN — không tick thì không hiện.*")
-                    banner = gr.Checkbox(value=False, label="Bật banner 2 thanh trên/dưới")
-                    banner_title = gr.Textbox(label="Chữ thanh TRÊN — title giật tít (để trống + bật AI SEO → tự lấy title)", value="", visible=False)
-                    banner_label = gr.Textbox(label="Chữ thanh DƯỚI — nhãn kênh cố định (sửa được)", value="Mỗi Ngày Một Chuyện", visible=False)
+                    banner = gr.Checkbox(value=True, label="Bật banner 2 thanh trên/dưới")
+                    banner_title = gr.Textbox(label="Chữ thanh TRÊN — title giật tít (để trống + bật AI SEO → tự lấy title)", value="", visible=True)
+                    banner_label = gr.Textbox(label="Chữ thanh DƯỚI — nhãn kênh cố định (sửa được)", value="Mỗi Ngày Một Chuyện", visible=True)
 
                 run_btn = gr.Button("▶ Chạy", variant="primary")
             with gr.Column(scale=1):
@@ -557,6 +622,15 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     # Banner: chi hien 2 o chu khi tick "Bat banner"
     banner.change(lambda v: (gr.update(visible=v), gr.update(visible=v)),
                   inputs=[banner], outputs=[banner_title, banner_label])
+
+    # Chon ti le 16:9 (video ngang) -> tu dong bat banner + hien 2 o chu.
+    # Ti le khac -> khong dong cham (de nguoi dung tu quyet).
+    def _aspect_banner(asp):
+        if asp == "16:9":
+            return gr.update(value=True), gr.update(visible=True), gr.update(visible=True)
+        return gr.update(), gr.update(), gr.update()
+    aspect.change(_aspect_banner, inputs=[aspect],
+                  outputs=[banner, banner_title, banner_label])
 
     # Nut Chay: bam -> cuon len dau + hien loading tren nut, chay xong -> tra lai nut
     run_btn.click(
