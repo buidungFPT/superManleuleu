@@ -96,6 +96,7 @@ class Options:
     strip_meta: bool = True       # xoa metadata goc
     crf: int = 23                 # muc nen x264: thap=net+nang, cao=nhe+giam net. 23 = can bang dep/nhe
     preset: str = "fast"          # toc do encode: slow=file nho hon, fast=nhanh hon. "fast" can bang
+    gpu_encode: bool = True       # nen video bang GPU (NVENC) thay vi CPU (x264); GPU loi -> tu lui ve x264
     audio_kbps: int = 128         # bitrate audio (128k du tot, nhe hon 160k)
     clean_work: bool = True       # xoa SACH work/<name> sau khi xuat xong (SEO da luu rieng ra output/<name>.seo.txt)
     # --- Tang tuong tac / SEO ---
@@ -995,6 +996,27 @@ def _find_font():
     return None
 
 
+def _vcodec_args(opts, force_x264=False):
+    """Args codec video: GPU NVENC (neu bat gpu_encode) hoac x264 (CPU)."""
+    if not force_x264 and getattr(opts, "gpu_encode", False):
+        # NVENC dung -cq thay -crf; preset p1(nhanh)..p7(net), p5 can bang.
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+                "-cq", str(opts.crf), "-b:v", "0"]
+    return ["-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf)]
+
+
+def _run_encode(build_cmd, opts, cwd):
+    """Chay lenh encode (build_cmd nhan list args codec). NVENC loi -> tu lui ve x264 (CPU)."""
+    try:
+        run(build_cmd(_vcodec_args(opts)), cwd=cwd)
+    except Exception as e:
+        if getattr(opts, "gpu_encode", False):
+            log(f"  NVENC (GPU) loi ({str(e)[:50]}) -> chuyen ve x264 (CPU).")
+            run(build_cmd(_vcodec_args(opts, force_x264=True)), cwd=cwd)
+        else:
+            raise
+
+
 def post_process(in_path, out_path, opts, trim_start):
     """Pass cuoi: cat khoang lang dau + hook 3s + CTA cuoi + doi toc do.
     Tat ca trong 1 lan encode de giu dong bo va do net."""
@@ -1072,17 +1094,18 @@ def post_process(in_path, out_path, opts, trim_start):
         [x for x in (["cat lang dau" if trim_start > 0.01 else ""] + need +
                      (["speed"] if need_speed else [])) if x]))
 
-    cmd = [FFMPEG, "-y"]
-    if trim_start > 0.01:
-        cmd += ["-ss", f"{trim_start:.3f}"]
-    cmd += ["-i", str(in_path)]
-    if vparts:
-        cmd += ["-vf", ",".join(vparts)]
-    if need_speed:
-        cmd += ["-af", f"atempo={opts.speed:.4f}"]
-    cmd += ["-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf),
-            "-c:a", "aac", "-b:a", f"{opts.audio_kbps}k", str(out_path)]
-    run(cmd, cwd=str(workdir))
+    def build(vc):
+        cmd = [FFMPEG, "-y"]
+        if trim_start > 0.01:
+            cmd += ["-ss", f"{trim_start:.3f}"]
+        cmd += ["-i", str(in_path)]
+        if vparts:
+            cmd += ["-vf", ",".join(vparts)]
+        if need_speed:
+            cmd += ["-af", f"atempo={opts.speed:.4f}"]
+        cmd += vc + ["-c:a", "aac", "-b:a", f"{opts.audio_kbps}k", str(out_path)]
+        return cmd
+    _run_encode(build, opts, str(workdir))
 
 
 def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
@@ -1099,34 +1122,39 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     # audio_wav=None -> giu nguyen am thanh goc cua video (che do chi phu de)
     keep_orig_audio = audio_wav is None
     vdur = ffprobe_duration(video)   # do dai chuan = do dai VIDEO goc
-    cmd = [FFMPEG, "-y", "-i", str(video)]
-    if not keep_orig_audio:
-        cmd += ["-i", str(audio_wav)]
-    if vf:
-        cmd += ["-vf", vf, "-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf)]
-    else:
-        cmd += ["-c:v", "copy"]
-    if opts.fps and opts.fps > 0:
-        cmd += ["-r", str(opts.fps)]
     af = []
     if opts.normalize_audio:
         af.append("loudnorm=I=-14:TP=-1.5:LRA=11")
-    # apad: don audio im lang cho DAI bang video -> -shortest cat dung do dai video,
+    # apad: don audio im lang cho DAI bang video -> cat dung do dai video,
     # tranh loi audio long tieng ngan hon video lam CAT NGAN phan duoi.
     af.append("apad")
     audio_src = "0:a:0" if keep_orig_audio else "1:a:0"
-    cmd += ["-map", "0:v:0", "-map", audio_src]
-    cmd += ["-af", ",".join(af)]
-    cmd += ["-c:a", "aac", "-b:a", f"{opts.audio_kbps}k"]
-    if opts.strip_meta:
-        cmd += ["-map_metadata", "-1"]
-    # Cat cung theo do dai VIDEO (apad da don audio cho du dai) -> khong bi cat ngan,
-    # cung khong bi keo dai do audio thua. -shortest khong dang tin khi dung apad.
-    if vdur > 0.1:
-        cmd += ["-t", f"{vdur:.3f}", str(target)]
+
+    def build(vc):
+        cmd = [FFMPEG, "-y", "-i", str(video)]
+        if not keep_orig_audio:
+            cmd += ["-i", str(audio_wav)]
+        if vf:
+            cmd += ["-vf", vf] + vc
+        else:
+            cmd += ["-c:v", "copy"]
+        if opts.fps and opts.fps > 0:
+            cmd += ["-r", str(opts.fps)]
+        cmd += ["-map", "0:v:0", "-map", audio_src]
+        cmd += ["-af", ",".join(af)]
+        cmd += ["-c:a", "aac", "-b:a", f"{opts.audio_kbps}k"]
+        if opts.strip_meta:
+            cmd += ["-map_metadata", "-1"]
+        if vdur > 0.1:
+            cmd += ["-t", f"{vdur:.3f}", str(target)]
+        else:
+            cmd += ["-shortest", str(target)]
+        return cmd
+
+    if vf:
+        _run_encode(build, opts, str(workdir))   # GPU NVENC, loi -> lui x264
     else:
-        cmd += ["-shortest", str(target)]
-    run(cmd, cwd=str(workdir))
+        run(build(None), cwd=str(workdir))        # -c:v copy, khong encode
 
     if need_post:
         post_process(target, out_path, opts, trim_start)
@@ -1282,6 +1310,8 @@ def main():
                     help="Muc nen x264 (18-28): nho=net+nang, lon=nhe+giam net. 23 can bang")
     ap.add_argument("--preset", default="fast",
                     help="Preset x264 (ultrafast..slow): cham hon = file nho hon")
+    ap.add_argument("--no-gpu-encode", action="store_true",
+                    help="Nen video bang CPU (x264) thay vi GPU NVENC")
     ap.add_argument("--audio-kbps", type=int, default=128, help="Bitrate audio, vd 128")
     ap.add_argument("--keep-work", action="store_true",
                     help="Giu lai file tam trong work/ (mac dinh tu xoa sau khi xuat xong)")
@@ -1353,7 +1383,7 @@ def main():
         crop=args.crop, delogo=args.delogo,
         scale=scale, fps=args.fps, grade=args.grade, mirror=args.mirror,
         speed=args.speed, normalize_audio=not args.no_normalize,
-        ocr_region=args.ocr_region,
+        ocr_region=args.ocr_region, gpu_encode=not args.no_gpu_encode,
     )
 
     if args.unique:

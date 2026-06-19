@@ -137,7 +137,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          seo_style="normal", brand="", promo="", subtitle_only=False,
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
          raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
-         use_ocr=True, ocr_region=0.60, progress=gr.Progress()):
+         use_ocr=True, ocr_region=0.60, gpu_encode=True, progress=gr.Progress()):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -157,7 +157,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         banner=banner, banner_title=banner_title.strip(),
         banner_label=banner_label.strip(),
         raw_mode=raw_mode, crf=int(crf), translate_ai=translate_ai,
-        ocr_region=float(ocr_region),
+        ocr_region=float(ocr_region), gpu_encode=gpu_encode,
     )
     if unique:
         apply_unique_preset(opts)
@@ -214,7 +214,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
         shown = max(shown, floor)
         shown = min(shown + (ceil - shown) * 0.10 + 0.002, ceil - 0.003)
         shown = max(shown, floor)
-        progress(shown, desc=f"{int(shown*100)}% — {desc}")
+        progress(shown, desc=desc)   # Gradio tu hien %, chi can mo ta buoc
         yield gr.update(), gr.update(), gr.update(), cur
         time.sleep(0.7)
     t.join()
@@ -440,6 +440,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                                  ("Nét tối đa — file to", 19),
                                  ("Nhẹ nhất — file nhỏ", 27)],
                         value=23, label="Dung lượng / chất lượng (nén video)")
+                    gpu_encode = gr.Checkbox(value=True,
+                        label="🎮 Nén video bằng GPU (NVENC) — nhanh hơn nhiều, nhẹ CPU (GPU lỗi tự lùi về CPU)")
                     gr.Markdown("*Lưu ý: nâng lên 4K không tạo thêm chi tiết thật nếu video gốc nét thấp — chỉ tăng dung lượng. Muốn file nhẹ: chọn 1080p + 'Cân bằng'.*")
 
                 with gr.Accordion("⚙️ Tối ưu đăng nền tảng (chống trùng lặp + chuẩn hóa)", open=True):
@@ -645,8 +647,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
                 gr.State("normal"), gr.State(""), gr.State(""), subtitle_only,
                 hook_secs, banner, banner_title, banner_label, raw_mode, crf,
-                translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region],
+                translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region, gpu_encode],
         outputs=[out_video, out_files, out_seo, out_log],
+        show_progress_on=[out_log],
     ).then(
         lambda: gr.update(value="▶ Chạy", interactive=True),
         outputs=[run_btn],
@@ -666,6 +669,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 a_raw, gr.State(23), gr.State(True), gr.State(True),
                 gr.State(False), gr.State(False)],
         outputs=[a_video, a_files, a_seo, a_log],
+        show_progress_on=[a_log],
     )
 
 if __name__ == "__main__":
