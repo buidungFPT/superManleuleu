@@ -62,13 +62,26 @@ def _is_chinese_line(txt):
     return cjk >= 0.5 * max(1, alnum)
 
 
-def _join_line(res, min_conf):
+# Cau canh bao/watermark Douyin hay chay co dinh -> chan san (du tan suat khong bat duoc)
+_WATERMARK_PHRASES = (
+    "不支持任何形式赌博", "纯属虚构", "剧情演绎", "无不良引导", "请勿模仿",
+    "情节虚构", "切勿模仿", "理性投资", "珍爱生命", "如有雷同",
+)
+
+
+def _is_watermark(txt):
+    return any(p in txt for p in _WATERMARK_PHRASES)
+
+
+def _join_line(res, min_conf, drop=()):
     """Gop o chu OCR thanh 1 dong. CHI lay cum chu THAP NHAT (phu de o day),
-    bo chu/do hoa nam cao hon (man hinh dien thoai, logo, ti so...) va dong it chu Han."""
+    bo chu/do hoa nam cao hon (man hinh dien thoai, logo, ti so...), dong it chu Han,
+    va cac dong watermark/canh bao co dinh (drop = text xuat hien o hau het khung)."""
     if not res:
         return ""
     items = [(box, txt, conf) for (box, txt, conf) in res
-             if conf >= min_conf and txt.strip() and _is_chinese_line(txt)]
+             if conf >= min_conf and txt.strip() and _is_chinese_line(txt)
+             and _norm(txt) not in drop and not _is_watermark(txt)]
     if not items:
         return ""
 
@@ -88,6 +101,28 @@ def _join_line(res, min_conf):
     return "".join(t.strip() for _, t, _ in items)
 
 
+def _watermark_texts(ocr_frames, min_conf, frac=0.55):
+    """Tim cac dong xuat hien o PHAN LON khung OCR -> watermark/canh bao co dinh.
+    Phu de that chi hien vai giay (tan suat thap); watermark hien gan nhu moi khung."""
+    from collections import Counter
+    c = Counter()
+    nf = 0
+    for res in ocr_frames:
+        if not res:
+            continue
+        nf += 1
+        seen = set()
+        for box, txt, conf in res:
+            if conf >= min_conf and _is_chinese_line(txt):
+                k = _norm(txt)
+                if k and k not in seen:
+                    seen.add(k)
+                    c[k] += 1
+    if nf < 4:
+        return set()
+    return {k for k, v in c.items() if v >= frac * nf}
+
+
 def extract_subs_ocr(video, workdir=None, region_top=0.60, sample_fps=2.0, min_conf=0.55):
     """Doc phu de chay san o vung DAY video. Tra segments [{start,end,text}]."""
     R.log("Buoc 3 (OCR): Doc chu Trung chay san tren video...")
@@ -102,10 +137,11 @@ def extract_subs_ocr(video, workdir=None, region_top=0.60, sample_fps=2.0, min_c
 
     # pyrefly: ignore [missing-import]
     import numpy as np
-    raw = []
+    frames = []          # (t, res) cho moi khung quet (res dung chung cho khung trung)
+    ocr_frames = []      # ket qua OCR cua cac khung THUC SU OCR (de tim watermark)
     idx = 0
     prev_mask = None
-    prev_text = ""
+    prev_res = None
     last_ocr_t = -999.0
     n_ocr = 0
     FORCE_EVERY = 1.5   # an toan: du mat na "giong", cu ~1.5s OCR lai 1 lan de KHONG bo sot
@@ -137,12 +173,19 @@ def extract_subs_ocr(video, workdir=None, region_top=0.60, sample_fps=2.0, min_c
                         res, _ = ocr(c)
                     except Exception:
                         res = None
-                    prev_text = _join_line(res, min_conf)
+                    prev_res = res
+                    ocr_frames.append(res)
                     last_ocr_t = t
                     n_ocr += 1
-                raw.append((t, prev_text))
+                frames.append((t, prev_res))
         idx += 1
     cap.release()
+
+    # Tim watermark/canh bao co dinh (text xuat hien o hau het khung) -> loai khoi moi dong
+    drop = _watermark_texts(ocr_frames, min_conf)
+    if drop:
+        R.log(f"  Loai {len(drop)} dong watermark/canh bao co dinh (vd cot chu doc ben le).")
+    raw = [(t, _join_line(res, min_conf, drop)) for t, res in frames]
     R.log(f"  (OCR {n_ocr} khung / {len(raw)} khung quet -> bo qua khung trung cho nhanh)")
 
     # Gom cac khung lien tiep cung 1 phu de -> 1 doan

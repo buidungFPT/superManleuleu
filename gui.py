@@ -416,11 +416,11 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     sub = gr.Checkbox(value=True, label="Burn phụ đề Việt")
                     sub_size = gr.Slider(8, 28, value=12, step=1, label="Cỡ chữ phụ đề (nhỏ ~ 10-12)")
                 sub_box = gr.Checkbox(value=True, label="⬜ Phụ đề chữ ĐEN nền TRẮNG (bỏ tick = chữ trắng viền đen)")
-                sub_cover = gr.Checkbox(value=False, label="🚫 Che phụ đề Trung gốc (dải đen che chữ Trung cháy sẵn ở đáy, đặt phụ đề Việt lên)")
+                sub_cover = gr.Checkbox(value=True, label="🌫️ Làm MỜ dải đáy che phụ đề Trung gốc + đặt phụ đề Việt lên (chống lộ reup, nhìn tự nhiên)")
                 use_ocr = gr.Checkbox(value=True, label="📖 Dịch theo CHỮ trên video (OCR) — bắt đúng phụ đề Trung cháy sẵn. BỎ TICK nếu video KHÔNG có chữ → dịch theo âm thanh")
-                ocr_region = gr.Slider(0.30, 0.80, value=0.60, step=0.02,
+                ocr_region = gr.Slider(0.30, 0.80, value=0.80, step=0.02,
                     label="↕️ Vùng quét chữ OCR (kéo TRÁI = quét rộng/cả màn hình nếu chữ nằm CAO; PHẢI = chỉ quét đáy)",
-                    info="Mặc định 0.60 = quét 40% dưới. Chữ nằm cao như video phỏng vấn → kéo về 0.40–0.45. Luôn chỉ lấy dòng chữ THẤP NHẤT nên không lo đọc nhầm chữ trên cao.")
+                    info="Mặc định 0.80 = quét 20% đáy (né watermark cột dọc bên lề). Chữ nằm cao như video phỏng vấn → kéo về 0.40–0.45. Luôn chỉ lấy dòng chữ THẤP NHẤT nên không lo đọc nhầm chữ trên cao.")
                 subtitle_only = gr.Checkbox(value=True, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
                 raw_mode = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
                 keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn) — chỉ khi CÓ lồng tiếng")

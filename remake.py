@@ -77,11 +77,11 @@ class Options:
     sub: bool = True              # burn phu de
     sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
     sub_box: bool = True          # phu de chu DEN tren nen TRANG (True) hay chu trang vien den (False)
-    sub_cover: bool = False       # che phu de Trung goc (chay san) bang dai duoi day, dat phu de Viet len
+    sub_cover: bool = True        # che phu de Trung goc bang LAM MO (blur) dai day + dat phu de Viet len (chong lo reup)
     subtitle_only: bool = False   # CHI them phu de Viet, GIU nguyen tieng/nhac goc (khong long tieng)
     raw_mode: bool = False        # GIU NGUYEN goc: khong STT/dich/long tieng/phu de/hook (chi chinh hinh + overlay)
     use_ocr: bool = True          # doc phu de Trung CHAY SAN tren hinh (OCR) thay vi nghe am thanh; rong -> tu chuyen sang nghe
-    ocr_region: float = 0.60      # vung quet chu tu day len: 0.60 = quet 40% duoi; ha thap -> quet rong hon (chu nam cao). Luon chi giu cum chu THAP NHAT
+    ocr_region: float = 0.80      # vung quet chu tu day len: 0.80 = quet 20% duoi (ne watermark cot doc ben le); ha thap -> quet rong hon (chu nam cao). Luon chi giu cum chu THAP NHAT
     keep_music: bool = False      # giu nhac nen goc (Demucs)
     music_vol: float = 0.55       # am luong nhac nen khi tron
     crop: float = 0.0             # ty le crop moi canh (0.06 = cat 6% vien) de xoa watermark vien
@@ -929,21 +929,36 @@ def build_video_filter(video, srt_name, opts):
                 parts.append(f"delogo=x={int(x)}:y={int(y)}:w={int(ww)}:h={int(hh)}")
             except Exception:
                 log(f"  o delogo '{box}' sai dinh dang (can x:y:w:h), bo qua.")
-    # 5b. Che phu de Trung goc: dai mau phu kin vung day (noi chu Trung chay san)
-    if opts.sub_cover:
-        # dai cao ~16% tu day; chu Trung thuong nam o day -> bi che kin
-        parts.append("drawbox=x=0:y=ih*0.84:w=iw:h=ih*0.16:color=black:t=fill")
-    # 6. Phu de (cuoi cung)
+    # 6. Phu de Viet: chuan bi chuoi filter (dat SAU khi che chu Trung)
+    sub_filter = ""
     if opts.sub and srt_name:
         fs = max(6, int(opts.sub_size))
+        # Che chu Trung -> ha phu de Viet XUONG nam GON trong dai blur (sat day).
+        mv = 6 if opts.sub_cover else 40
         if opts.sub_box:
             # Chu DEN tren nen TRANG (BorderStyle=3 = hop nen dac). Mau ASS = &HAABBGGRR
             style = (f"FontName=Arial,FontSize={fs},PrimaryColour=&H00000000,"
-                     f"OutlineColour=&H00FFFFFF,BorderStyle=3,Outline=4,Shadow=0,MarginV=40")
+                     f"OutlineColour=&H00FFFFFF,BorderStyle=3,Outline=4,Shadow=0,MarginV={mv}")
         else:
             # Chu trang vien den (kieu cu)
-            style = f"FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV=40"
-        parts.append(f"subtitles={srt_name}:force_style='{style}'")
+            style = f"FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV={mv}"
+        sub_filter = f"subtitles={srt_name}:force_style='{style}'"
+
+    # 5b. Che phu de Trung goc: dai MONG (vua dong chu) o day, blur NHE + toi rat nhe,
+    # roi burn phu de Viet (box trang) DE LEN che chu Trung. Khong che nhieu khung hinh.
+    if opts.sub_cover:
+        pre = ",".join(parts)
+        prefix = (pre + ",") if pre else ""
+        tail = ("," + sub_filter) if sub_filter else ""
+        return (
+            f"{prefix}split[covm][covs];"
+            f"[covs]crop=iw:ih*0.08:0:ih*0.92,boxblur=10:2,eq=brightness=-0.04:contrast=0.96[covb];"
+            f"[covm][covb]overlay=0:H-h{tail}"
+        )
+
+    # Khong che: phu de noi vao chuoi tuyen tinh nhu cu
+    if sub_filter:
+        parts.append(sub_filter)
     return ",".join(parts)
 
 
@@ -1187,6 +1202,7 @@ def process_one(url, name, opts: Options):
     if opts.raw_mode:
         log("Che do GIU NGUYEN GOC: bo qua STT/dich/long tieng/phu de. Giu am thanh goc.")
         opts.sub = False
+        opts.sub_cover = False     # giu nguyen 100% -> khong lam mo day
         opts.auto_hook = False
         opts.trim_silence = False
         out_path = OUTPUT / f"{name}.mp4"
@@ -1219,6 +1235,7 @@ def process_one(url, name, opts: Options):
         # nhung van toi uu hinh (crop/scale/grade) + overlay (brand/promo/gia/banner/cta).
         log("Khong co thoai (chi nhac/hinh) -> giu am thanh goc, chi toi uu hinh + overlay.")
         opts.sub = False           # khong co gi de lam phu de
+        opts.sub_cover = False     # khong co phu de Viet -> khong lam mo day
         opts.auto_hook = False     # khong co noi dung de tu sinh hook
         opts.trim_silence = False  # khong biet moc thoai -> khong cat
         out_path = OUTPUT / f"{name}.mp4"
@@ -1304,8 +1321,8 @@ def main():
                     help="Giu nguyen goc: khong STT/dich/long tieng/phu de/hook, giu am thanh goc")
     ap.add_argument("--no-ocr", action="store_true",
                     help="Khong doc chu tren hinh (OCR); dich theo am thanh (Whisper). Dung khi video KHONG co phu de chay san")
-    ap.add_argument("--ocr-region", type=float, default=0.60,
-                    help="Vung quet chu OCR tu tren xuong (0.60 = quet 40%% duoi). Ha thap (0.40) neu chu nam cao")
+    ap.add_argument("--ocr-region", type=float, default=0.80,
+                    help="Vung quet chu OCR tu tren xuong (0.80 = quet 20%% duoi). Ha thap (0.40) neu chu nam cao")
     ap.add_argument("--crf", type=int, default=23,
                     help="Muc nen x264 (18-28): nho=net+nang, lon=nhe+giam net. 23 can bang")
     ap.add_argument("--preset", default="fast",
