@@ -26,7 +26,7 @@ import os
 import re
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from pathlib import Path
 
 # Console Windows mac dinh cp1252 -> ep UTF-8 de in duoc tieng Trung/Viet
@@ -407,7 +407,7 @@ def _groq_complete(prompt, key, model):
     r = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json={"model": model, "temperature": 0.3,
+        json={"model": model, "temperature": 0.2,
               "messages": [{"role": "user", "content": prompt}]},
         timeout=120,
     )
@@ -430,6 +430,15 @@ def llm_available():
                 or os.environ.get("GEMINI_API_KEY", "").strip())
 
 
+def _strip_think(s):
+    """Bo khoi suy nghi <think>...</think> (model Qwen3) neu co, tra text sach."""
+    if not s:
+        return s
+    s = re.sub(r"<think>.*?</think>", "", s, flags=re.S)
+    s = re.sub(r"^.*?</think>", "", s, flags=re.S)  # phong khi thieu the mo
+    return s.strip()
+
+
 def _llm_text(prompt):
     """Goi LLM: uu tien Groq (free, thoang), khong duoc thi Gemini. Tra text. Loi het -> raise."""
     import time
@@ -438,7 +447,7 @@ def _llm_text(prompt):
     providers = []
     if groq_key:
         providers.append(("Groq", groq_key,
-                          os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"), _groq_complete))
+                          os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"), _groq_complete))
     if gem_key:
         providers.append(("Gemini", gem_key,
                           os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), _gemini_complete))
@@ -448,7 +457,7 @@ def _llm_text(prompt):
     for name, key, model, fn in providers:
         for attempt in range(3):
             try:
-                return fn(prompt, key, model)
+                return _strip_think(fn(prompt, key, model))
             except Exception as e:
                 last = e
                 s = str(e)
@@ -464,13 +473,19 @@ def _ai_translate_batch(lines):
     Parse theo so [n] nen lech dong KHONG lam hong ca lo. Loi mang/API -> raise."""
     numbered = "\n".join(f"[{i+1}] {t}" for i, t in enumerate(lines))
     prompt = (
-        "Bạn là dịch giả phụ đề phim/clip Trung Quốc sang tiếng Việt. "
-        "Dịch các câu thoại sau sang tiếng Việt sao cho:\n"
-        "- SÁT NGHĨA, đúng ngữ cảnh hội thoại (các câu liền mạch với nhau).\n"
-        "- TỰ NHIÊN như người Việt nói, NGẮN GỌN (để lồng tiếng/phụ đề), không lan man, không thêm ý.\n"
-        "- Mỗi câu dịch độc lập, GIỮ NGUYÊN số thứ tự ở đầu.\n"
-        f"Trả về ĐÚNG {len(lines)} dòng, MỖI DÒNG theo định dạng: [số] bản dịch\n"
-        "KHÔNG thêm giải thích, KHÔNG gộp dòng, KHÔNG bỏ dòng.\n\nCÁC CÂU:\n" + numbered
+        "Bạn là dịch giả phụ đề phim Trung Quốc sang tiếng Việt, dịch theo mạch hội thoại.\n"
+        "TRƯỚC KHI DỊCH (tự nghĩ, KHÔNG in ra): đọc CẢ đoạn, xác định có những nhân vật nào và "
+        "QUAN HỆ giữa họ (vợ-chồng, mẹ-con, anh-em, sếp-nhân viên...). Lưu ý 1 người có thể VỪA là "
+        "con (với mẹ) VỪA là chồng (với vợ) — phải xét trong TỪNG câu họ đang nói với AI.\n"
+        "Yêu cầu dịch:\n"
+        "- DỊCH SÁT NGHĨA câu gốc, ĐÚNG ngữ cảnh thoại phim. TUYỆT ĐỐI không bịa, không thêm ý, không diễn giải dài.\n"
+        "- TỰ NHIÊN như người Việt nói; NGẮN GỌN gần bằng độ dài câu gốc (để lồng tiếng/phụ đề).\n"
+        "- XƯNG HÔ theo ĐÚNG người NGHE trong câu đó (chồng nói vợ: anh-em; con nói mẹ: con-mẹ; "
+        "ông/bà-cháu, sếp-nhân viên, bạn bè...). Mặc định lịch sự đúng vai. "
+        "CHỈ dùng 'mày/tao' khi nhân vật THỰC SỰ thô lỗ/giận dữ/thù địch.\n"
+        "- Mỗi câu giữ NGUYÊN số thứ tự ở đầu.\n"
+        f"Chỉ in ra ĐÚNG {len(lines)} dòng, MỖI DÒNG: [số] bản dịch. KHÔNG giải thích, KHÔNG gộp/bỏ dòng.\n"
+        "/no_think\n\nCÁC CÂU:\n" + numbered
     )
     raw = (_llm_text(prompt) or "").strip()
     out = [None] * len(lines)
@@ -952,7 +967,7 @@ def build_video_filter(video, srt_name, opts):
         tail = ("," + sub_filter) if sub_filter else ""
         return (
             f"{prefix}split[covm][covs];"
-            f"[covs]crop=iw:ih*0.08:0:ih*0.92,boxblur=10:2,eq=brightness=-0.04:contrast=0.96[covb];"
+            f"[covs]crop=iw:ih*0.08:0:ih*0.92,boxblur=22:3:6:2,eq=brightness=-0.08:contrast=0.92[covb];"
             f"[covm][covb]overlay=0:H-h{tail}"
         )
 
@@ -1189,7 +1204,40 @@ def _cleanup_work(workdir, keep=()):
 
 
 # ---------------- Pipeline cho 1 video ----------------
-def process_one(url, name, opts: Options):
+# ============ 2 PHA: dich truoc -> (tuy chon) sua tay -> ghep video ============
+
+def _segments_to_editable(segments):
+    """segments -> van ban SUA TAY (moi dong 1 cau Viet, co so thu tu [n])."""
+    return "\n".join(f"[{i}] {(s.get('vi') or '').strip()}"
+                     for i, s in enumerate(segments, 1))
+
+
+def _segments_to_reference(segments):
+    """Cot chu Trung goc (CHI DOC) — cung so thu tu de doi chieu khi sua."""
+    return "\n".join(f"[{i}] {(s.get('text') or '').strip()}"
+                     for i, s in enumerate(segments, 1))
+
+
+_EDIT_LINE = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
+
+
+def _apply_editable(segments, text):
+    """Ghi ban dich da sua (tu textbox) tro lai segments theo so thu tu [n]."""
+    edited = {}
+    for ln in (text or "").splitlines():
+        m = _EDIT_LINE.match(ln)
+        if m:
+            edited[int(m.group(1))] = m.group(2).strip()
+    for i, s in enumerate(segments, 1):
+        if i in edited and edited[i]:
+            s["vi"] = edited[i]
+    return segments
+
+
+def _phase_translate(url, name, opts: Options):
+    """PHA 1: tai + OCR/STT + dich.
+    Tra ("done", out_path) neu KHONG can sua (giu nguyen goc / khong thoai),
+    hoac ("edit", {video, workdir, segments}) de co the sua ban dich roi moi ghep."""
     WORK.mkdir(exist_ok=True)
     OUTPUT.mkdir(exist_ok=True)
     workdir = WORK / name
@@ -1210,7 +1258,7 @@ def process_one(url, name, opts: Options):
         if opts.clean_work:
             _cleanup_work(workdir)
         log(f"XONG! Video tai: {out_path}")
-        return out_path
+        return ("done", out_path)
 
     # Lay phu de: uu tien OCR (doc chu Trung tren hinh) -> bat 100% cau, timing chuan.
     # Khong co chu (OCR rong) -> tu chuyen sang nghe am thanh (Whisper).
@@ -1243,7 +1291,7 @@ def process_one(url, name, opts: Options):
         if opts.clean_work:
             _cleanup_work(workdir)
         log(f"XONG! Video tai: {out_path}")
-        return out_path
+        return ("done", out_path)
     if opts.auto_gender and not opts.subtitle_only:
         if wav is None:
             wav = extract_audio(video, workdir)
@@ -1254,6 +1302,17 @@ def process_one(url, name, opts: Options):
     else:
         segments = translate_segments(segments)
 
+    srt_path = workdir / "sub.srt"
+    write_srt(segments, srt_path)
+    (workdir / "transcript.json").write_text(
+        json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
+    return ("edit", {"video": str(video), "workdir": str(workdir), "segments": segments})
+
+
+def _phase_build(name, segments, video, workdir, opts: Options):
+    """PHA 2: SEO + cat lang dau + ghep video (long tieng / chi phu de)."""
+    video = Path(video)
+    workdir = Path(workdir)
     srt_path = workdir / "sub.srt"
     write_srt(segments, srt_path)
     (workdir / "transcript.json").write_text(
@@ -1301,6 +1360,54 @@ def process_one(url, name, opts: Options):
         _cleanup_work(workdir)
     log(f"XONG! Video tai: {out_path}")
     return out_path
+
+
+def process_one(url, name, opts: Options):
+    """Chay full 1 phat: dich -> ghep luon (khong dung sua tay)."""
+    status, data = _phase_translate(url, name, opts)
+    if status == "done":
+        return data
+    return _phase_build(name, data["segments"], data["video"], data["workdir"], opts)
+
+
+def translate_only(url, name, opts: Options):
+    """PHA 1 cho che do 2 BUOC: dich xong -> luu state.json + tra ban dich de SUA TAY.
+    GIU work/ (khong xoa) de buoc 2 ghep lai.
+    Tra dict: {status:'done', out_path} | {status:'edit', name, n, editable, reference}."""
+    status, data = _phase_translate(url, name, opts)
+    if status == "done":
+        return {"status": "done", "out_path": str(data)}
+    segments = data["segments"]
+    workdir = Path(data["workdir"])
+    state = {
+        "name": name,
+        "video": data["video"],
+        "workdir": str(workdir),
+        "segments": segments,
+        "opts": asdict(opts),
+    }
+    (workdir / "state.json").write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    editable = _segments_to_editable(segments)
+    (OUTPUT / f"{name}.edit.txt").write_text(editable, encoding="utf-8")
+    log(f"  Da dich xong {len(segments)} dong. Sua ban dich roi bam 'Tiep tuc ghep video'.")
+    return {"status": "edit", "name": name, "n": len(segments),
+            "editable": editable, "reference": _segments_to_reference(segments)}
+
+
+def resume_build(name, edited_text):
+    """PHA 2 cho che do 2 BUOC: doc ban dich da sua (textbox) -> ghep video."""
+    workdir = WORK / name
+    state_f = workdir / "state.json"
+    if not state_f.exists():
+        raise RuntimeError(
+            f"Khong tim thay ban dich da luu cho '{name}'. "
+            f"Hay bam 'Buoc 1: Dich truoc' truoc da.")
+    state = json.loads(state_f.read_text(encoding="utf-8"))
+    segments = state["segments"]
+    _apply_editable(segments, edited_text)
+    opts = Options(**state["opts"])
+    return _phase_build(name, segments, state["video"], state["workdir"], opts)
 
 
 def main():

@@ -27,6 +27,11 @@ output/
 log_qua_dem.txt
 log*.txt
 
+# Log tam cua GUI (chay nen)
+*.log
+_gui_out.log
+_gui_err.log
+
 # He dieu hanh / IDE
 .DS_Store
 Thumbs.db
