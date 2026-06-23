@@ -215,6 +215,154 @@ def _normalize_url(url):
     return url
 
 
+def _cookie_attempts():
+    """Lan luot cac cach lay cookie khi tai that bai (Douyin hay can cookie moi).
+    Uu tien FILE cookies.txt (tin cay nhat tren Windows vi Chrome/Edge ma hoa
+    App-Bound/DPAPI nen --cookies-from-browser thuong that bai)."""
+    files = []
+    env_file = os.environ.get("YTDLP_COOKIES", "").strip()
+    if env_file:
+        files.append(env_file)
+    files.append(str(ROOT / "cookies.txt"))          # mac dinh: tha cookies.txt vao thu muc tool
+    for f in files:
+        if f and Path(f).exists():
+            yield (f"file cookie ({Path(f).name})", ["--cookies", f])
+    # Muon truc tiep tu trinh duyet — chi chay duoc tren may KHONG bi App-Bound encryption
+    browser = os.environ.get("YTDLP_BROWSER", "").strip().lower()
+    for b in ([browser] if browser else ["firefox", "chrome", "edge", "brave"]):
+        if b:
+            yield (f"cookie tu {b}", ["--cookies-from-browser", b])
+
+
+# UA dien thoai: trang share iesdouyin tra ve du lieu video day du khi UA la mobile
+_DY_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+          "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1")
+
+
+def _douyin_cookie_header():
+    """Doc cookies.txt (Netscape) -> chuoi 'k=v; ...' cho cac cookie domain douyin (neu co)."""
+    files = []
+    env_file = os.environ.get("YTDLP_COOKIES", "").strip()
+    if env_file:
+        files.append(env_file)
+    files.append(str(ROOT / "cookies.txt"))
+    for f in files:
+        pf = Path(f)
+        if not pf.exists():
+            continue
+        cks = []
+        for ln in pf.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.startswith("#") or not ln.strip():
+                continue
+            parts = ln.split("\t")
+            if len(parts) >= 7 and "douyin" in parts[0]:
+                cks.append(f"{parts[5]}={parts[6]}")
+        if cks:
+            return "; ".join(cks)
+    return ""
+
+
+def _douyin_id(url):
+    """Lay aweme_id tu link douyin (ke ca link rut gon v.douyin.com -> theo redirect)."""
+    import urllib.request
+    m = re.search(r"/video/(\d+)", url) or re.search(r"[?&](?:modal_id|aweme_id)=(\d+)", url)
+    if m:
+        return m.group(1)
+    try:  # link rut gon: theo redirect lay link day du
+        req = urllib.request.Request(url, headers={"User-Agent": _DY_UA})
+        r = urllib.request.urlopen(req, timeout=20)
+        m = re.search(r"/video/(\d+)", r.geturl()) or re.search(r"(\d{15,})", r.geturl())
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    m = re.search(r"(\d{15,})", url)
+    return m.group(1) if m else None
+
+
+def _douyin_direct_url(url):
+    """Vong qua API web bi chan: doc trang share iesdouyin -> link mp4 truc tiep (bo watermark).
+    Tra (mp4_url, tieu_de) hoac (None, None)."""
+    import json
+    import urllib.request
+    import gzip
+    vid = _douyin_id(url)
+    if not vid:
+        return None, None
+    headers = {"User-Agent": _DY_UA, "Accept-Encoding": "gzip"}
+    ck = _douyin_cookie_header()
+    if ck:
+        headers["Cookie"] = ck
+    try:
+        req = urllib.request.Request(
+            f"https://www.iesdouyin.com/share/video/{vid}/", headers=headers)
+        r = urllib.request.urlopen(req, timeout=25)
+        raw = r.read()
+        if r.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+        html = raw.decode("utf-8", "replace")
+    except Exception as e:
+        log(f"  Douyin: khong doc duoc trang share ({str(e)[:50]}).")
+        return None, None
+    m = (re.search(r'_ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>', html, re.S)
+         or re.search(r'_ROUTER_DATA\s*=\s*(\{.*\})', html, re.S))
+    if not m:
+        return None, None
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return None, None
+    play, title = [], [None]
+
+    def walk(o):
+        if isinstance(o, dict):
+            pa = o.get("play_addr")
+            if isinstance(pa, dict):
+                ul = pa.get("url_list") or pa.get("urlList") or []
+                if ul:
+                    play.append(ul[0])
+            if title[0] is None and isinstance(o.get("desc"), str) and o["desc"].strip():
+                title[0] = o["desc"].strip()
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(data)
+    if not play:
+        return None, None
+    purl = play[0]
+    if purl.startswith("//"):
+        purl = "https:" + purl
+    purl = purl.replace("/playwm/", "/play/")   # bo logo watermark Douyin
+    # Trang share mac dinh tra 720p, nhung video goc thuong 1080p -> ep ratio=1080p de lay
+    # ban net nhat; neu link 1080p hong thi lui ve link goc (720p).
+    urls = []
+    hi = re.sub(r"(?i)ratio=[^&]+", "ratio=1080p", purl) if "ratio=" in purl else purl
+    for u in (hi, purl):
+        if u and u not in urls:
+            urls.append(u)
+    return urls, title[0]
+
+
+def _download_stream(url, dst):
+    """Tai 1 file mp4 truc tiep (stream) ve dst. Tra True neu OK."""
+    import urllib.request
+    import shutil
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _DY_UA})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            if getattr(r, "status", 200) != 200:
+                return False
+            with open(dst, "wb") as f:
+                shutil.copyfileobj(r, f, length=1024 * 256)
+    except Exception as e:
+        log(f"  Tai truc tiep loi: {str(e)[:60]}")
+        return False
+    return dst.exists() and dst.stat().st_size > 100000
+
+
 def download(url, workdir):
     log("Buoc 1: Tai video...")
     url = _normalize_url(url)
@@ -230,13 +378,57 @@ def download(url, workdir):
         except Exception:
             pass
     out_tpl = str(workdir / "source.%(ext)s")
-    run([sys.executable, "-m", "yt_dlp", "-f", "bv*+ba/b", "--force-overwrites",
-         "--merge-output-format", "mp4", "-o", out_tpl, url])
-    vids = [v for v in workdir.glob("source.*")
-            if v.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
-    if not vids:
-        raise RuntimeError("Khong tai duoc video.")
-    return vids[0]
+    base = [sys.executable, "-m", "yt_dlp", "-f", "bv*+ba/b", "--force-overwrites",
+            "--merge-output-format", "mp4", "-o", out_tpl]
+
+    def _got_video():
+        vids = [v for v in workdir.glob("source.*")
+                if v.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
+        return vids[0] if vids else None
+
+    def _try(extra):
+        r = subprocess.run(base + extra + [url], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+    # DOUYIN: API web cua yt-dlp dang hong (thieu chu ky a_bogus) -> UU TIEN tai tu
+    # trang share iesdouyin (lay link CDN truc tiep, bo watermark). On dinh hon nhieu.
+    if "douyin" in url.lower():
+        try:
+            direct_urls, _title = _douyin_direct_url(url)
+        except Exception as e:
+            direct_urls = None
+            log(f"  Douyin resolver loi: {str(e)[:60]}")
+        if direct_urls:
+            log("  Douyin: lay link tu trang share (bo qua API web bi chan)...")
+            dst = workdir / "source.mp4"
+            for u in direct_urls:                      # uu tien 1080p, lui ve 720p neu hong
+                if _download_stream(u, dst):
+                    w, h = ffprobe_wh(dst)
+                    log(f"  Tai xong: source.mp4 ({w}x{h}, ~{dst.stat().st_size // 1048576} MB).")
+                    return dst
+            log("  Tai truc tiep khong duoc -> thu yt-dlp.")
+
+    # Lan 1: tai thang (khong cookie) — nhanh, du cho phan lon link
+    code, out = _try([])
+    if code == 0 and _got_video():
+        return _got_video()
+
+    # That bai: thu lan luot cac cach lay cookie (Douyin hay can cookie moi)
+    if "cookie" in out.lower() or "douyin" in url.lower():
+        log("  Tai thang khong duoc (co the thieu cookie) -> thu muon cookie...")
+        for label, extra in _cookie_attempts():
+            log(f"  Thu {label}...")
+            code2, out2 = _try(extra)
+            if code2 == 0 and _got_video():
+                log(f"  OK — tai duoc bang {label}.")
+                return _got_video()
+
+    sys.stderr.write(out)
+    raise RuntimeError(
+        "Khong tai duoc video. Voi Douyin: API web cua yt-dlp dang bi chan; tool da thu\n"
+        "  doc trang share nhung khong duoc (video co the rieng tu/da xoa, hoac mang chan).\n"
+        "  Thu lai, hoac tai tay file mp4 roi keo vao tool (ho tro file local).")
 
 
 def get_channel_videos(channel_url, limit):
@@ -1221,17 +1413,35 @@ def _segments_to_reference(segments):
 _EDIT_LINE = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
 
 
+# Ky tu de AN HAN 1 dong (phai go ro rang -> tranh an nham). De trong KHONG an.
+_HIDE_TOKENS = {"-", "--", "---", "x", "X", "//", "(bo)", "(bỏ)", "(an)", "(ẩn)"}
+
+
 def _apply_editable(segments, text):
-    """Ghi ban dich da sua (tu textbox) tro lai segments theo so thu tu [n]."""
+    """Ghi ban dich da sua (tu textbox) tro lai segments theo so thu tu [n]. Tra ve
+    danh sach segments DA LOC:
+      - [n] co chu        -> dung chu do
+      - [n] de TRONG       -> GIU ban dich goc (an toan: lo xoa nham van rollback ve goc)
+      - [n] go dau '-'     -> AN HAN dong do (khong phu de, khong long tieng)
+      - thieu han dong [n] -> giu ban dich goc"""
     edited = {}
     for ln in (text or "").splitlines():
         m = _EDIT_LINE.match(ln)
         if m:
             edited[int(m.group(1))] = m.group(2).strip()
+    out, hidden = [], 0
     for i, s in enumerate(segments, 1):
-        if i in edited and edited[i]:
-            s["vi"] = edited[i]
-    return segments
+        v = edited.get(i)
+        if v in _HIDE_TOKENS:        # go '-' (hoac x, //) -> co y AN dong nay
+            hidden += 1
+            continue
+        if v:                        # co chu moi -> dung chu da sua
+            s["vi"] = v
+        # v is None (khong co dong) hoac "" (de trong) -> giu ban dich goc
+        out.append(s)
+    if hidden:
+        log(f"  An {hidden} dong (go dau '-') -> khong hien phu de/long tieng.")
+    return out
 
 
 def _phase_translate(url, name, opts: Options):
@@ -1372,13 +1582,27 @@ def process_one(url, name, opts: Options):
 
 def translate_only(url, name, opts: Options):
     """PHA 1 cho che do 2 BUOC: dich xong -> luu state.json + tra ban dich de SUA TAY.
-    GIU work/ (khong xoa) de buoc 2 ghep lai.
-    Tra dict: {status:'done', out_path} | {status:'edit', name, n, editable, reference}."""
+    GIU work/ (khong xoa) de buoc 2 ghep lai. Neu bat banner & chua nhap title -> tao
+    san title giat tit (tu SEO) de nguoi dung SUA truoc khi ghep.
+    Tra dict: {status:'done', out_path} | {status:'edit', name, n, editable, reference, banner_title}."""
     status, data = _phase_translate(url, name, opts)
     if status == "done":
         return {"status": "done", "out_path": str(data)}
     segments = data["segments"]
     workdir = Path(data["workdir"])
+
+    # Goi y title thanh TREN tu SEO (chi khi bat banner & chua nhap title san)
+    suggested_title = None
+    if opts.banner and not opts.banner_title:
+        try:
+            seo_data = generate_seo(segments, name, opts)
+            if seo_data:
+                suggested_title = (seo_data.get("title") or "").strip() or None
+                if suggested_title:
+                    log(f"  Goi y title banner: {suggested_title}")
+        except Exception as e:
+            log(f"  Tao goi y title that bai ({str(e)[:50]}).")
+
     state = {
         "name": name,
         "video": data["video"],
@@ -1390,13 +1614,14 @@ def translate_only(url, name, opts: Options):
         json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     editable = _segments_to_editable(segments)
     (OUTPUT / f"{name}.edit.txt").write_text(editable, encoding="utf-8")
-    log(f"  Da dich xong {len(segments)} dong. Sua ban dich roi bam 'Tiep tuc ghep video'.")
+    log(f"  Da dich xong {len(segments)} dong. Sua ban dich (va title) roi bam 'Tiep tuc ghep video'.")
     return {"status": "edit", "name": name, "n": len(segments),
-            "editable": editable, "reference": _segments_to_reference(segments)}
+            "editable": editable, "reference": _segments_to_reference(segments),
+            "banner_title": suggested_title}
 
 
-def resume_build(name, edited_text):
-    """PHA 2 cho che do 2 BUOC: doc ban dich da sua (textbox) -> ghep video."""
+def resume_build(name, edited_text, banner_title=None):
+    """PHA 2 cho che do 2 BUOC: doc ban dich da sua (+ title thanh tren da sua) -> ghep video."""
     workdir = WORK / name
     state_f = workdir / "state.json"
     if not state_f.exists():
@@ -1404,9 +1629,13 @@ def resume_build(name, edited_text):
             f"Khong tim thay ban dich da luu cho '{name}'. "
             f"Hay bam 'Buoc 1: Dich truoc' truoc da.")
     state = json.loads(state_f.read_text(encoding="utf-8"))
-    segments = state["segments"]
-    _apply_editable(segments, edited_text)
+    segments = _apply_editable(state["segments"], edited_text)
+    if not segments:
+        raise RuntimeError("Tat ca cac dong deu bi de trong -> khong con phu de nao de ghep.")
     opts = Options(**state["opts"])
+    # Title thanh TREN da sua tay tu giao dien -> uu tien dung (de trong = de SEO tu lay)
+    if banner_title is not None:
+        opts.banner_title = banner_title.strip()
     return _phase_build(name, segments, state["video"], state["workdir"], opts)
 
 

@@ -270,8 +270,9 @@ def _run_translate(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub
                    hook_secs=3.0, banner=False, banner_title="", banner_label="",
                    raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
                    use_ocr=True, ocr_region=0.60, gpu_encode=True, progress=gr.Progress()):
-    """BUOC 1 (2 buoc): chi dich -> tra ban dich de sua tay + cot chu Trung doi chieu.
-    Outputs: [tl_edit, tl_ref, tl_continue, tl_name, out_log]."""
+    """BUOC 1 (2 buoc): chi dich -> tra ban dich de sua tay + cot chu Trung doi chieu +
+    goi y title thanh tren (neu bat banner). Outputs: [tl_edit, tl_ref, tl_continue,
+    tl_name, out_log, banner_title]."""
     opts = _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                       keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
                       grade, mirror, speed, normalize, trim_silence, hook, auto_hook, cta,
@@ -298,29 +299,34 @@ def _run_translate(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub
 
     t = threading.Thread(target=worker, daemon=True)
     for _, _, _, cur in _progress_loop(t, buf, progress, 4, "Bắt đầu dịch...", "Dịch xong ✅"):
-        yield gr.update(), gr.update(), gr.update(), gr.update(), cur
+        yield gr.update(), gr.update(), gr.update(), gr.update(), cur, gr.update()
 
     data = result["data"]
     log_txt = buf.getvalue()
     if not data:
-        yield (gr.update(), gr.update(), gr.update(visible=False), "", log_txt)
+        yield (gr.update(), gr.update(), gr.update(visible=False), "", log_txt, gr.update())
         return
     if data.get("status") == "done":
         # giu nguyen goc / khong thoai -> khong co gi de sua, video da xuat luon
         yield (gr.update(value="(Video này không có phụ đề để sửa — đã xuất xong bên phải.)"),
                gr.update(value=""), gr.update(visible=False), "",
-               log_txt + f"\n\n✅ Đã xuất: {data.get('out_path')}")
+               log_txt + f"\n\n✅ Đã xuất: {data.get('out_path')}", gr.update())
         return
+    # Co title goi y -> do vao o "Chu thanh TREN" cho sua; khong co -> giu nguyen o
+    title = data.get("banner_title")
+    title_upd = gr.update(value=title) if title else gr.update()
+    extra = " (đã gợi ý sẵn title thanh trên — sửa được)" if title else ""
     yield (gr.update(value=data["editable"]),
            gr.update(value=data["reference"]),
            gr.update(visible=True),
            data["name"],
-           log_txt + f"\n\n✅ Đã dịch {data.get('n')} dòng. Sửa bản dịch bên dưới rồi bấm "
-                     f"'Bước 2: Tiếp tục ghép video'.")
+           log_txt + f"\n\n✅ Đã dịch {data.get('n')} dòng{extra}. Sửa bản dịch (và title) "
+                     f"rồi bấm 'Bước 2: Tiếp tục ghép video'.",
+           title_upd)
 
 
-def _run_resume(name, edited_text, progress=gr.Progress()):
-    """BUOC 2 (2 buoc): doc ban dich da sua -> ghep video. Outputs nhu _run."""
+def _run_resume(name, edited_text, banner_title="", progress=gr.Progress()):
+    """BUOC 2 (2 buoc): doc ban dich + title da sua -> ghep video. Outputs nhu _run."""
     nm = (name or "").strip()
     buf = io.StringIO()
     state = {"video": None, "files": [], "seo": ""}
@@ -331,7 +337,7 @@ def _run_resume(name, edited_text, progress=gr.Progress()):
                 if not nm:
                     print("Chua co ban dich. Hay bam 'Buoc 1: Dich truoc' truoc da.")
                     return
-                out = resume_build(nm, edited_text)
+                out = resume_build(nm, edited_text, banner_title)
                 if out:
                     state["video"] = str(out)
                     state["files"].append(str(out))
@@ -776,10 +782,35 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     aspect.change(_aspect_banner, inputs=[aspect],
                   outputs=[banner, banner_title, banner_label])
 
-    # Nut Chay: bam -> cuon len dau + hien loading tren nut, chay xong -> tra lai nut
+    # Nhan goc cua 3 nut chay (de khoi phuc sau khi chay xong)
+    _BTN_RUN = "▶ Chạy (dịch + ghép thẳng vào video)"
+    _BTN_STEP1 = "✋ Bước 1: Dịch trước (chưa ghép)"
+    _BTN_STEP2 = "▶ Bước 2: Tiếp tục ghép video"
+    _run_chain_btns = [run_btn, tl_btn, tl_continue]
+
+    # Khi BAT KY nut nao dang chay -> khoa CA 3 nut (nut dang chay hien spinner),
+    # chay xong -> mo lai ca 3. Tranh bam chong cheo nhieu video cung luc (de OOM GPU).
+    def _lock_run():    # nut Chay
+        return (gr.update(value="⏳ Đang chạy...", interactive=False),
+                gr.update(interactive=False), gr.update(interactive=False))
+
+    def _lock_step1():  # nut Buoc 1
+        return (gr.update(interactive=False),
+                gr.update(value="⏳ Đang dịch...", interactive=False),
+                gr.update(interactive=False))
+
+    def _lock_step2():  # nut Buoc 2
+        return (gr.update(interactive=False), gr.update(interactive=False),
+                gr.update(value="⏳ Đang ghép...", interactive=False))
+
+    def _unlock_all():  # mo lai ca 3 (giu nguyen an/hien cua Buoc 2)
+        return (gr.update(value=_BTN_RUN, interactive=True),
+                gr.update(value=_BTN_STEP1, interactive=True),
+                gr.update(value=_BTN_STEP2, interactive=True))
+
+    # Nut Chay: khoa 3 nut + cuon len dau -> chay -> mo lai 3 nut
     run_btn.click(
-        lambda: gr.update(value="⏳ Đang chạy...", interactive=False),
-        outputs=[run_btn],
+        _lock_run, outputs=_run_chain_btns,
         js="() => window.scrollTo({top: 0, behavior: 'smooth'})",
     ).then(
         _run,
@@ -793,8 +824,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
         outputs=[out_video, out_files, out_seo, out_log],
         show_progress_on=[prog_area],
     ).then(
-        lambda: gr.update(value="▶ Chạy (dịch + ghép thẳng vào video)", interactive=True),
-        outputs=[run_btn],
+        _unlock_all, outputs=_run_chain_btns,
     )
 
     # 2 BUOC: Buoc 1 chi dich -> hien ban dich de sua; Buoc 2 ghep video
@@ -806,29 +836,25 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     hook_secs, banner, banner_title, banner_label, raw_mode, crf,
                     translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region, gpu_encode]
     tl_btn.click(
-        lambda: gr.update(value="⏳ Đang dịch...", interactive=False),
-        outputs=[tl_btn],
+        _lock_step1, outputs=_run_chain_btns,
     ).then(
         _run_translate,
         inputs=_step_inputs,
-        outputs=[tl_edit, tl_ref, tl_continue, tl_name, out_log],
+        outputs=[tl_edit, tl_ref, tl_continue, tl_name, out_log, banner_title],
         show_progress_on=[prog_area],
     ).then(
-        lambda: gr.update(value="✋ Bước 1: Dịch trước (chưa ghép)", interactive=True),
-        outputs=[tl_btn],
+        _unlock_all, outputs=_run_chain_btns,
     )
     tl_continue.click(
-        lambda: gr.update(value="⏳ Đang ghép...", interactive=False),
-        outputs=[tl_continue],
+        _lock_step2, outputs=_run_chain_btns,
         js="() => window.scrollTo({top: 0, behavior: 'smooth'})",
     ).then(
         _run_resume,
-        inputs=[tl_name, tl_edit],
+        inputs=[tl_name, tl_edit, banner_title],
         outputs=[out_video, out_files, out_seo, out_log],
         show_progress_on=[prog_area],
     ).then(
-        lambda: gr.update(value="▶ Bước 2: Tiếp tục ghép video", interactive=True),
-        outputs=[tl_continue],
+        _unlock_all, outputs=_run_chain_btns,
     )
 
     # Affiliate: nhieu thiet lap bat san qua gr.State, chi lo cac o quan trong

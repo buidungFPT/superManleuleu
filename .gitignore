@@ -32,6 +32,10 @@ log*.txt
 _gui_out.log
 _gui_err.log
 
+# Cookie trinh duyet (NHAY CAM - khong day len git)
+cookies.txt
+*.cookies.txt
+
 # He dieu hanh / IDE
 .DS_Store
 Thumbs.db
