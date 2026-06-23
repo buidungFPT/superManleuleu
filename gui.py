@@ -616,9 +616,9 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     tl_name = gr.State("")
                     with gr.Row():
                         tl_ref = gr.Textbox(label="🀄 Chữ Trung gốc (đối chiếu — chỉ đọc)",
-                                            lines=16, interactive=False)
+                                            lines=16, interactive=False, elem_id="dich_ref")
                         tl_edit = gr.Textbox(label="✏️ Bản dịch tiếng Việt — SỬA TRỰC TIẾP rồi bấm Bước 2",
-                                             lines=16, interactive=True)
+                                             lines=16, interactive=True, elem_id="dich_edit")
                     tl_continue = gr.Button("▶ Bước 2: Tiếp tục ghép video", variant="primary", visible=False)
 
                 run_btn = gr.Button("▶ Chạy (dịch + ghép thẳng vào video)", variant="primary")
@@ -873,6 +873,29 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
         outputs=[a_video, a_files, a_seo, a_log],
         show_progress_on=[a_prog],
     )
+
+    # Cuon dong bo 2 o "Chu Trung goc" <-> "Ban dich Viet" de doi chieu tung dong.
+    _SYNC_SCROLL_JS = """
+    () => {
+      function attach() {
+        const a = document.querySelector('#dich_ref textarea');
+        const b = document.querySelector('#dich_edit textarea');
+        if (!a || !b) { setTimeout(attach, 800); return; }
+        if (a.dataset.synced) return;
+        a.dataset.synced = b.dataset.synced = '1';
+        let lock = false;
+        const mk = (src, dst) => () => {
+          if (lock) return; lock = true;
+          dst.scrollTop = src.scrollTop;
+          requestAnimationFrame(() => { lock = false; });
+        };
+        a.addEventListener('scroll', mk(a, b));
+        b.addEventListener('scroll', mk(b, a));
+      }
+      attach();
+    }
+    """
+    demo.load(js=_SYNC_SCROLL_JS)
 
 if __name__ == "__main__":
     demo.launch(inbrowser=True)
