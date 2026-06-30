@@ -78,10 +78,16 @@ class Options:
     sub_size: int = 12            # co chu phu de (nho ~ 10-12, lon ~ 18+)
     sub_box: bool = True          # phu de chu DEN tren nen TRANG (True) hay chu trang vien den (False)
     sub_cover: bool = True        # che phu de Trung goc bang LAM MO (blur) dai day + dat phu de Viet len (chong lo reup)
+    cover_y: float = 0.0          # (tu OCR) tam dai chu Trung theo ty le tu tren (0 = mac dinh che day; >0 = che dung cho chu nam cao)
+    cover_h: float = 0.0          # (tu OCR) chieu cao dai chu Trung theo ty le
     subtitle_only: bool = False   # CHI them phu de Viet, GIU nguyen tieng/nhac goc (khong long tieng)
     raw_mode: bool = False        # GIU NGUYEN goc: khong STT/dich/long tieng/phu de/hook (chi chinh hinh + overlay)
     use_ocr: bool = True          # doc phu de Trung CHAY SAN tren hinh (OCR) thay vi nghe am thanh; rong -> tu chuyen sang nghe
-    ocr_region: float = 0.80      # vung quet chu tu day len: 0.80 = quet 20% duoi (ne watermark cot doc ben le); ha thap -> quet rong hon (chu nam cao). Luon chi giu cum chu THAP NHAT
+    ocr_region: float = 0.60      # vung quet chu tu day len: 0.60 = quet tu 60% xuong (bat duoc phu de nam cao ~70%); da co loc chu rac nen quet rong van sach. Luon chi giu cum chu THAP NHAT
+    ocr_floating: bool = False    # BAT chu 'troi noi' (tieu de/caption khong co dinh) tren ca man hinh -> dat phu de Viet DE LEN dung vi tri (che chu Trung). Cham hon (OCR ca khung)
+    ocr_top_line: bool = False    # BAT title hien DAU video: quet CA KHUNG ~top_secs giay dau, tra MOI dong de nguoi dung tu chon ([Fn]) -> dich + che + dat chu Viet len. Title hay nam giua/duoi (vd 61%) nen phai quet ca khung
+    top_secs: float = 2.0         # so giay DAU video de quet title troi noi (khi ocr_top_line bat)
+    floating_ass: str = ""        # (noi bo) ten file ASS chu troi noi de burn; set tam khi render
     keep_music: bool = False      # giu nhac nen goc (Demucs)
     music_vol: float = 0.55       # am luong nhac nen khi tron
     crop: float = 0.0             # ty le crop moi canh (0.06 = cat 6% vien) de xoa watermark vien
@@ -646,6 +652,7 @@ def _llm_text(prompt):
     if not providers:
         raise RuntimeError("Khong co GROQ_API_KEY / GEMINI_API_KEY")
     last = None
+    tried = []
     for name, key, model, fn in providers:
         for attempt in range(3):
             try:
@@ -653,10 +660,12 @@ def _llm_text(prompt):
             except Exception as e:
                 last = e
                 s = str(e)
-                wait = 10 * (attempt + 1) if ("429" in s or "RESOURCE_EXHAUSTED" in s
-                                              or "rate" in s.lower()) else 3 * (attempt + 1)
+                rate = "429" in s or "RESOURCE_EXHAUSTED" in s or "rate" in s.lower()
+                tried.append(f"{name}({'rate-limit' if rate else type(e).__name__})")
+                wait = 10 * (attempt + 1) if rate else 3 * (attempt + 1)
                 time.sleep(min(wait, 20))
-    raise last
+    # Tat ca provider deu loi -> bao ro de caller fallback (Google). KHONG lam sap run.
+    raise RuntimeError(f"LLM that bai sau khi thu {', '.join(tried)} :: {str(last)[:160]}")
 
 
 def _ai_translate_batch(lines):
@@ -812,11 +821,140 @@ def _srt_time(t):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+_SRT_LEAD = 0.4   # cho phu de Viet hien SOM hon 0.4s (bu tre OCR ghi gio chu Trung)
+
+
 def write_srt(segments, path):
     lines = []
-    for i, s in enumerate(segments, 1):
-        lines += [str(i), f"{_srt_time(s['start'])} --> {_srt_time(s['end'])}", s["vi"], ""]
+    segs = sorted(segments, key=lambda s: s["start"])
+    for i, s in enumerate(segs, 1):
+        start = s["start"] - _SRT_LEAD                       # hien som hon -> khop luc chu Trung hien
+        if i > 1:
+            start = max(start, segs[i - 2]["end"])           # khong de len cau truoc
+        start = max(0.0, start)
+        end = s["end"] if s["end"] > start else start + 0.3
+        lines += [str(i), f"{_srt_time(start)} --> {_srt_time(end)}", s["vi"], ""]
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+_SRT_TS = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
+
+
+def _srt_intervals(path, merge_gap=0.6, pad_pre=0.4, pad_post=0.3):
+    """Doc khoang (start,end) giay tu file .srt -> khoang CHE blur.
+    - Gop cac cau sat nhau (gap < merge_gap) thanh dai che LIEN TUC (thoai lien tuc -> che lien tuc).
+    - pad_pre: che bat SOM hon (OCR ghi gio chu Trung thuong TRE -> chu Trung lo truoc khi che,
+      nen bat che som de chong lo). pad_post: giu che them chut sau.
+    Chi tat che khi IM LANG that su (gap > merge_gap)."""
+    try:
+        txt = Path(path).read_text(encoding="utf-8")
+    except Exception:
+        return []
+    iv = []
+    for m in _SRT_TS.finditer(txt):
+        a = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + int(m[4]) / 1000.0
+        b = int(m[5]) * 3600 + int(m[6]) * 60 + int(m[7]) + int(m[8]) / 1000.0
+        if b > a:
+            iv.append((a, b))
+    iv.sort()
+    merged = []
+    for a, b in iv:
+        if merged and a - merged[-1][1] <= merge_gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    # Pad 2 dau roi gop lai neu chong nhau (chong chu Trung lo truoc khi che kip bat)
+    padded = [(max(0.0, a - pad_pre), b + pad_post) for a, b in merged]
+    out = []
+    for a, b in padded:
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _ass_time(t):
+    """Thoi gian kieu ASS: h:mm:ss.cc (centisecond)."""
+    h = int(t // 3600); t -= h * 3600
+    m = int(t // 60);   t -= m * 60
+    s = int(t);         cs = int(round((t - s) * 100))
+    if cs >= 100:
+        cs = 99
+    return f"{h:d}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _ass_escape(s):
+    """Escape text trong ASS (tranh { } va xuong dong lam vo cu phap)."""
+    return (s or "").replace("\\", "\\\\").replace("{", "(").replace("}", ")").replace("\n", " ").strip()
+
+
+def write_floating_ass(captions, path, video_w, video_h):
+    """Tao file ASS dat chu Viet DE LEN dung vi tri chu Trung 'troi noi'.
+    Moi caption co nhieu 'seg' (bam vi tri tung khung). Moi seg = 2 dong:
+    (0) o nen che chu goc theo mau nen + (1) chu Viet o giua o.
+    Toa do theo PIXEL goc -> PlayRes = kich thuoc video goc (libass tu scale dong bo)."""
+    head = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {video_w}\n"
+        f"PlayResY: {video_h}\n"
+        "WrapStyle: 2\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
+        "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Float,Arial,40,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,"
+        "2,0,5,0,0,0,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    lines = [head]
+    for cap in captions:
+        vi = _ass_escape(cap.get("vi") or cap.get("text") or "")
+        for seg in cap.get("segs", []):
+            st, en = _ass_time(seg["start"]), _ass_time(seg["end"])
+            padx = seg["w"] * 0.10 + 6
+            pady = seg["h"] * 0.14 + 4
+            x, y = seg["x"] - padx, seg["y"] - pady
+            w, h = seg["w"] + 2 * padx, seg["h"] + 2 * pady
+            color = seg.get("color", "&H000000")
+            # (0) o nen dac che chu Trung (ve hinh chu nhat \p1)
+            rect = (f"{{\\an7\\pos({x:.0f},{y:.0f})\\1c{color}\\bord0\\shad0\\p1}}"
+                    f"m 0 0 l {w:.0f} 0 {w:.0f} {h:.0f} 0 {h:.0f}{{\\p0}}")
+            lines.append(f"Dialogue: 0,{st},{en},Float,,0,0,0,,{rect}")
+            # (1) chu Viet trang vien den o giua o
+            cx, cy = seg["x"] + seg["w"] / 2.0, seg["y"] + seg["h"] / 2.0
+            fs_h = max(14, int(seg["h"] * 0.92))           # co theo chieu cao chu goc
+            # Chu Viet THUONG DAI HON chu Trung -> thu co cho VUA BE NGANG KHUNG (tranh tran/cat mep)
+            avail = video_w * 0.92
+            fs_w = int(avail / max(1, len(vi)) / 0.58) if vi else fs_h   # ~0.58*fs = be ngang 1 ky tu
+            fs = max(12, min(fs_h, fs_w))
+            # Giu tam chu trong khung (uoc luong be ngang chu da chon) -> khong loi ra le
+            half = len(vi) * fs * 0.58 / 2.0
+            cxc = min(max(cx, half + video_w * 0.03), video_w - half - video_w * 0.03)
+            txt = (f"{{\\an5\\pos({cxc:.0f},{cy:.0f})\\fs{fs}"
+                   f"\\1c&H00FFFFFF&\\3c&H00000000&\\bord2\\shad0}}{vi}")
+            lines.append(f"Dialogue: 1,{st},{en},Float,,0,0,0,,{txt}")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _translate_floating(events, opts):
+    """Dich chu troi noi (Trung -> Viet) -> gan ev['vi']. events = list caption {text, segs}."""
+    if not events:
+        return events
+    tmp = [{"text": ev["text"], "start": 0.0, "end": 0.0} for ev in events]
+    try:
+        if opts.translate_ai and llm_available():
+            tmp = translate_segments_ai(tmp)
+        else:
+            tmp = translate_segments(tmp)
+    except Exception as e:
+        log(f"  Dich chu troi noi loi ({str(e)[:50]}) -> giu chu Trung.")
+    for ev, s in zip(events, tmp):
+        ev["vi"] = (s.get("vi") or ev["text"]).strip()
+    return events
 
 
 async def _synth(text, voice, out_path, rate="+0%", pitch="+0Hz"):
@@ -1098,10 +1236,14 @@ def generate_seo(segments, name, opts):
 
 
 # ---------------- Buoc 8: Ghep ----------------
-def build_video_filter(video, srt_name, opts):
+def build_video_filter(video, srt_name, opts, srt_path=None):
     """Tao chuoi filter video. Thu tu quan trong: bien doi hinh TRUOC, phu de SAU
     (de chu khong bi lat/mo). Speed xu ly o pass rieng cuoi cung."""
     parts = []
+    # 0. Chu TROI NOI: dat ASS o NGAY DAU (do phan giai GOC, PlayRes=khung goc) -> toa do
+    #    OCR khop chinh xac; crop/scale phia sau bien doi overlay cung video.
+    if getattr(opts, "floating_ass", ""):
+        parts.append(f"ass={opts.floating_ass}")
     # 1. Crop vien (xoa watermark ria) + phong to lai
     if opts.crop and opts.crop > 0:
         w, h = ffprobe_wh(video)
@@ -1109,13 +1251,32 @@ def build_video_filter(video, srt_name, opts):
         parts.append(f"crop=in_w*{1-2*m:.4f}:in_h*{1-2*m:.4f}:in_w*{m:.4f}:in_h*{m:.4f}")
         if w and h:
             parts.append(f"scale={w}:{h}")
-    # 2. Chuan hoa khung 9:16 (fill, khong meo: phong to roi cat dung kich thuoc)
+    # 2. Chuan hoa khung dich.
+    #    - Khung nguon GAN giong khung dich: fill (phong to roi cat) -> day khit, khong meo.
+    #    - Khung nguon LECH NHIEU (vd nguon DOC 9:16 -> xuat NGANG 16:9): KHONG zoom-cat (se
+    #      vo hinh, chi con 1 dai giua). Thay vao do dat video VUA KHIT giua khung + lap 2 ben
+    #      bang chinh video phong to + lam mo (kieu Reels), giu nguyen toan bo noi dung.
     if opts.scale:
         try:
             sw, sh = opts.scale.lower().split("x")
             sw, sh = int(sw), int(sh)
-            parts.append(f"scale={sw}:{sh}:force_original_aspect_ratio=increase")
-            parts.append(f"crop={sw}:{sh}")
+            w0, h0 = ffprobe_wh(video)
+            tgt_ar = sw / sh
+            src_ar = (w0 / h0) if (w0 and h0) else tgt_ar
+            if abs(src_ar - tgt_ar) / tgt_ar > 0.12:
+                # 1 phan tu = ca do thi split/overlay (composes voi chuoi tuyen tinh 2 dau)
+                parts.append(
+                    f"split[_bg][_fg];"
+                    f"[_bg]scale={sw}:{sh}:force_original_aspect_ratio=increase,"
+                    f"crop={sw}:{sh},boxblur=28:2[_bgb];"
+                    f"[_fg]scale={sw}:{sh}:force_original_aspect_ratio=decrease[_fgb];"
+                    f"[_bgb][_fgb]overlay=(W-w)/2:(H-h)/2"
+                )
+                log(f"  Khung nguon {w0}x{h0} lech nhieu voi {sw}x{sh} -> dat giua + nen mo 2 ben "
+                    f"(khong zoom vo hinh).")
+            else:
+                parts.append(f"scale={sw}:{sh}:force_original_aspect_ratio=increase")
+                parts.append(f"crop={sw}:{sh}")
         except Exception:
             log("  --scale sai dinh dang (can WxH), bo qua.")
     # 3. Lat ngang (truoc phu de de chu khong bi nguoc)
@@ -1136,31 +1297,57 @@ def build_video_filter(video, srt_name, opts):
                 parts.append(f"delogo=x={int(x)}:y={int(y)}:w={int(ww)}:h={int(hh)}")
             except Exception:
                 log(f"  o delogo '{box}' sai dinh dang (can x:y:w:h), bo qua.")
+    # Vi tri dai che: mac dinh sat day (ct=0.90). Neu OCR thay chu Trung nam CAO
+    # (cover_y > 0) -> che + dat phu de Viet DUNG CHO do (chong dinh kieu video ngang).
+    # Band blur CHI cao bang chu (cover_h da gom ca 2 dong neu co) + le nho -> khong che man hinh.
+    if opts.sub_cover and opts.cover_y and opts.cover_y > 0.12:
+        # Vi tri phu de Trung XE DICH theo dong (do thuc te: dinh ~70-72%, day ~74-79%) nen
+        # dai che phai du phu khoang dao dong -> phu kin, khong lo chu (nhat la phia DUOI).
+        # Van chi che vung phu de (1/4 duoi), khong cham mat/than chu the.
+        bh = max(0.08, min(0.13, (opts.cover_h or 0.04) * 1.5 + 0.04))
+        # Bias XUONG: phu nhieu hon phia duoi (chu hay lo o canh duoi).
+        ct = max(0.0, min(0.88, opts.cover_y - bh * 0.37))
+    else:
+        bh, ct = 0.08, 0.90
+    band_mid = ct + bh / 2.0          # TAM dai blur (de canh GIUA phu de Viet vao day)
+
     # 6. Phu de Viet: chuan bi chuoi filter (dat SAU khi che chu Trung)
     sub_filter = ""
     if opts.sub and srt_name:
         fs = max(6, int(opts.sub_size))
-        # Che chu Trung -> ha phu de Viet XUONG nam GON trong dai blur (sat day).
-        mv = 6 if opts.sub_cover else 40
+        # Canh GIUA phu de Viet vao dai blur: MarginV (khoang cach day khung, he 288) =
+        # vi tri TAM dai tu day - nua chieu cao chu (fs*0.6) -> chu nam chinh giua dai.
+        if opts.sub_cover:
+            mvv = max(2, int((1.0 - band_mid) * 288 - fs * 0.6))
+        else:
+            mvv = 40
         if opts.sub_box:
             # Chu DEN tren nen TRANG (BorderStyle=3 = hop nen dac). Mau ASS = &HAABBGGRR
             style = (f"FontName=Arial,FontSize={fs},PrimaryColour=&H00000000,"
-                     f"OutlineColour=&H00FFFFFF,BorderStyle=3,Outline=4,Shadow=0,MarginV={mv}")
+                     f"OutlineColour=&H00FFFFFF,BorderStyle=3,Outline=4,Shadow=0,MarginV={mvv}")
         else:
             # Chu trang vien den (kieu cu)
-            style = f"FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV={mv}"
+            style = f"FontName=Arial,FontSize={fs},Outline=1,Shadow=0,MarginV={mvv}"
         sub_filter = f"subtitles={srt_name}:force_style='{style}'"
 
-    # 5b. Che phu de Trung goc: dai MONG (vua dong chu) o day, blur NHE + toi rat nhe,
-    # roi burn phu de Viet (box trang) DE LEN che chu Trung. Khong che nhieu khung hinh.
+    # 5b. Che phu de Trung goc: dai blur (vua dong chu) o DUNG vi tri chu Trung,
+    # roi burn phu de Viet (box trang) DE LEN che chu Trung.
     if opts.sub_cover:
         pre = ",".join(parts)
         prefix = (pre + ",") if pre else ""
         tail = ("," + sub_filter) if sub_filter else ""
+        # CHI bat blur trong cac khoang CO phu de (theo .srt) -> khong con dai blur
+        # luon hien o giua man hinh khi dang khong co thoai.
+        enable = ""
+        intervals = _srt_intervals(srt_path) if srt_path else []
+        if intervals:
+            expr = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in intervals)
+            enable = f":enable='{expr}'"
         return (
             f"{prefix}split[covm][covs];"
-            f"[covs]crop=iw:ih*0.08:0:ih*0.92,boxblur=22:3:6:2,eq=brightness=-0.08:contrast=0.92[covb];"
-            f"[covm][covb]overlay=0:H-h{tail}"
+            f"[covs]crop=iw:ih*{bh:.4f}:0:ih*{ct:.4f},boxblur=22:3:6:2,"
+            f"eq=brightness=-0.08:contrast=0.92[covb];"
+            f"[covm][covb]overlay=0:H*{ct:.4f}{enable}{tail}"
         )
 
     # Khong che: phu de noi vao chuoi tuyen tinh nhu cu
@@ -1334,7 +1521,7 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
     log("Buoc 8: Ghep video + giong moi + toi uu nen tang...")
     workdir = Path(srt_path).parent if srt_path else Path(video).parent
     srt_name = Path(srt_path).name if srt_path else ""
-    vf = build_video_filter(video, srt_name, opts)
+    vf = build_video_filter(video, srt_name, opts, srt_path=srt_path)
 
     # Co can hau ky (cat lang/hook/cta/brand/promo/speed) khong?
     need_post = (trim_start > 0.01 or opts.hook or opts.cta or opts.brand or opts.promo
@@ -1398,19 +1585,31 @@ def _cleanup_work(workdir, keep=()):
 # ---------------- Pipeline cho 1 video ----------------
 # ============ 2 PHA: dich truoc -> (tuy chon) sua tay -> ghep video ============
 
-def _segments_to_editable(segments):
-    """segments -> van ban SUA TAY (moi dong 1 cau Viet, co so thu tu [n])."""
-    return "\n".join(f"[{i}] {(s.get('vi') or '').strip()}"
-                     for i, s in enumerate(segments, 1))
+_FLOAT_HEADER = "===== CHU TREN MAN HINH (tieu de tren cung / nhan noi) — [Fn] ====="
 
 
-def _segments_to_reference(segments):
+def _segments_to_editable(segments, floating=None):
+    """segments -> van ban SUA TAY (moi dong 1 cau Viet, [n] = thoai, [Fn] = chu troi noi)."""
+    lines = [f"[{i}] {(s.get('vi') or '').strip()}" for i, s in enumerate(segments, 1)]
+    if floating:
+        lines += ["", _FLOAT_HEADER]
+        lines += [f"[F{i}] {(f.get('vi') or f.get('text') or '').strip()}"
+                  for i, f in enumerate(floating, 1)]
+    return "\n".join(lines)
+
+
+def _segments_to_reference(segments, floating=None):
     """Cot chu Trung goc (CHI DOC) — cung so thu tu de doi chieu khi sua."""
-    return "\n".join(f"[{i}] {(s.get('text') or '').strip()}"
-                     for i, s in enumerate(segments, 1))
+    lines = [f"[{i}] {(s.get('text') or '').strip()}" for i, s in enumerate(segments, 1)]
+    if floating:
+        lines += ["", _FLOAT_HEADER]
+        lines += [f"[F{i}] {(f.get('text') or '').strip()}"
+                  for i, f in enumerate(floating, 1)]
+    return "\n".join(lines)
 
 
 _EDIT_LINE = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
+_FLOAT_EDIT_LINE = re.compile(r"^\s*\[F(\d+)\]\s?(.*)$")
 
 
 # Ky tu de AN HAN 1 dong (phai go ro rang -> tranh an nham). De trong KHONG an.
@@ -1444,6 +1643,29 @@ def _apply_editable(segments, text):
     return out
 
 
+def _apply_floating_edit(floating, text):
+    """Ghi ban dich da sua cho CHU TROI NOI theo [Fn] (cung quy tac: trong=giu goc, '-'=an)."""
+    if not floating:
+        return floating
+    edited = {}
+    for ln in (text or "").splitlines():
+        m = _FLOAT_EDIT_LINE.match(ln)
+        if m:
+            edited[int(m.group(1))] = m.group(2).strip()
+    out, hidden = [], 0
+    for i, f in enumerate(floating, 1):
+        v = edited.get(i)
+        if v in _HIDE_TOKENS:        # go '-' -> an chu troi noi nay
+            hidden += 1
+            continue
+        if v:
+            f["vi"] = v
+        out.append(f)
+    if hidden:
+        log(f"  An {hidden} chu troi noi (go dau '-').")
+    return out
+
+
 def _phase_translate(url, name, opts: Options):
     """PHA 1: tai + OCR/STT + dich.
     Tra ("done", out_path) neu KHONG can sua (giu nguyen goc / khong thoai),
@@ -1474,10 +1696,18 @@ def _phase_translate(url, name, opts: Options):
     # Khong co chu (OCR rong) -> tu chuyen sang nghe am thanh (Whisper).
     wav = None
     segments = None
+    _meta = {}
     if opts.use_ocr:
         try:
             import ocr_sub
-            segments = ocr_sub.extract_subs_ocr(video, region_top=opts.ocr_region)
+            # Gop bat TITLE vao chung luot OCR dich (khong mo lai video) -> nhanh hon
+            segments = ocr_sub.extract_subs_ocr(
+                video, region_top=opts.ocr_region, meta=_meta,
+                grab_title=opts.ocr_top_line, title_secs=opts.top_secs)
+            # Che dai blur DUNG CHO chu Trung (chong dinh kieu video ngang khi chu nam cao)
+            if _meta.get("cover_y"):
+                opts.cover_y = _meta["cover_y"]
+                opts.cover_h = _meta.get("cover_h", 0.0)
         except Exception as e:
             log(f"  OCR loi ({str(e)[:60]}) -> chuyen sang nghe am thanh.")
             segments = None
@@ -1516,17 +1746,54 @@ def _phase_translate(url, name, opts: Options):
     write_srt(segments, srt_path)
     (workdir / "transcript.json").write_text(
         json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
-    return ("edit", {"video": str(video), "workdir": str(workdir), "segments": segments})
+
+    # BAT chu troi noi (tieu de/caption khong co dinh) tren ca man hinh -> dich
+    floating = []
+    if opts.ocr_floating:
+        try:
+            import ocr_sub
+            floating = ocr_sub.extract_floating_captions(video)
+        except Exception as e:
+            log(f"  Bat chu troi noi loi ({str(e)[:60]}).")
+            floating = []
+    # BAT title hien DAU video. Uu tien lay tu lUOT OCR dich (da gop, khong mo lai video).
+    # Chi khi dich bang AM THANH (khong chay OCR) moi can quet rieng ~top_secs giay dau.
+    if opts.ocr_top_line:
+        top = _meta.get("title")            # da gop trong luot OCR dich (2s dau) -> [] hoac list
+        if top is None:                     # chi khi dich bang AM THANH (khong chay OCR)
+            try:
+                import ocr_sub
+                hs = opts.top_secs if opts.top_secs and opts.top_secs > 0 else 2.0
+                top = ocr_sub.extract_floating_captions(video, head_secs=hs)
+            except Exception as e:
+                log(f"  Bat title dau video loi ({str(e)[:60]}).")
+                top = []
+        floating = (floating or []) + (top or [])
+    if floating:
+        floating = _translate_floating(floating, opts)
+    return ("edit", {"video": str(video), "workdir": str(workdir),
+                     "segments": segments, "floating": floating})
 
 
-def _phase_build(name, segments, video, workdir, opts: Options):
-    """PHA 2: SEO + cat lang dau + ghep video (long tieng / chi phu de)."""
+def _phase_build(name, segments, video, workdir, opts: Options, floating=None):
+    """PHA 2: SEO + cat lang dau + ghep video (long tieng / chi phu de).
+    floating = list chu troi noi (neu co) -> burn ASS de len dung vi tri."""
     video = Path(video)
     workdir = Path(workdir)
     srt_path = workdir / "sub.srt"
     write_srt(segments, srt_path)
     (workdir / "transcript.json").write_text(
         json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Chu troi noi -> file ASS dat dung vi tri (che chu Trung). Burn ngay tu pass dau (mux).
+    opts.floating_ass = ""
+    if floating:
+        w, h = ffprobe_wh(video)
+        if w and h:
+            fa = workdir / "floating.ass"
+            write_floating_ass(floating, fa, w, h)
+            opts.floating_ass = fa.name
+            log(f"  Dat {len(floating)} chu troi noi (Viet) de len dung vi tri.")
 
     # SEO + auto hook (truoc khi render de co the chen hook)
     if opts.seo or (opts.auto_hook and not opts.hook) or (opts.banner and not opts.banner_title):
@@ -1577,7 +1844,8 @@ def process_one(url, name, opts: Options):
     status, data = _phase_translate(url, name, opts)
     if status == "done":
         return data
-    return _phase_build(name, data["segments"], data["video"], data["workdir"], opts)
+    return _phase_build(name, data["segments"], data["video"], data["workdir"], opts,
+                        data.get("floating"))
 
 
 def translate_only(url, name, opts: Options):
@@ -1608,20 +1876,27 @@ def translate_only(url, name, opts: Options):
         "video": data["video"],
         "workdir": str(workdir),
         "segments": segments,
+        "floating": data.get("floating", []),
         "opts": asdict(opts),
     }
     (workdir / "state.json").write_text(
         json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    editable = _segments_to_editable(segments)
+    floating = data.get("floating", [])
+    editable = _segments_to_editable(segments, floating)
     (OUTPUT / f"{name}.edit.txt").write_text(editable, encoding="utf-8")
-    log(f"  Da dich xong {len(segments)} dong. Sua ban dich (va title) roi bam 'Tiep tuc ghep video'.")
+    log(f"  Da dich xong {len(segments)} dong"
+        + (f" + {len(floating)} chu troi noi" if floating else "")
+        + ". Sua ban dich (va title) roi bam 'Tiep tuc ghep video'.")
     return {"status": "edit", "name": name, "n": len(segments),
-            "editable": editable, "reference": _segments_to_reference(segments),
+            "editable": editable,
+            "reference": _segments_to_reference(segments, floating),
             "banner_title": suggested_title}
 
 
-def resume_build(name, edited_text, banner_title=None):
-    """PHA 2 cho che do 2 BUOC: doc ban dich da sua (+ title thanh tren da sua) -> ghep video."""
+def resume_build(name, edited_text, banner_title=None, new_opts: "Options" = None):
+    """PHA 2 cho che do 2 BUOC: doc ban dich da sua (+ title da sua) -> ghep video.
+    new_opts != None: GHEP LAI voi option MOI tu giao dien (doi ti le/grade/giong... ma KHONG
+    dich lai). Giu lai vi tri chu Trung do OCR (cover_y/h). KHONG xoa work -> ghep lai nhieu lan."""
     workdir = WORK / name
     state_f = workdir / "state.json"
     if not state_f.exists():
@@ -1632,11 +1907,21 @@ def resume_build(name, edited_text, banner_title=None):
     segments = _apply_editable(state["segments"], edited_text)
     if not segments:
         raise RuntimeError("Tat ca cac dong deu bi de trong -> khong con phu de nao de ghep.")
-    opts = Options(**state["opts"])
-    # Title thanh TREN da sua tay tu giao dien -> uu tien dung (de trong = de SEO tu lay)
-    if banner_title is not None:
-        opts.banner_title = banner_title.strip()
-    return _phase_build(name, segments, state["video"], state["workdir"], opts)
+    floating = _apply_floating_edit(state.get("floating") or [], edited_text)
+    saved = Options(**state["opts"])
+    if new_opts is not None:
+        opts = new_opts
+        opts.cover_y = saved.cover_y     # giu vi tri/chieu cao chu Trung do OCR (de che dung cho)
+        opts.cover_h = saved.cover_h
+        if banner_title is not None and banner_title.strip():
+            opts.banner_title = banner_title.strip()
+    else:
+        opts = saved
+        if banner_title is not None:
+            opts.banner_title = banner_title.strip()
+    # GIU lai work + state.json -> co the doi option roi GHEP LAI nhieu lan (khong dich lai)
+    opts.clean_work = False
+    return _phase_build(name, segments, state["video"], state["workdir"], opts, floating)
 
 
 def main():

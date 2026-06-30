@@ -138,7 +138,7 @@ def _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                seo_style, brand, promo, subtitle_only,
                hook_secs, banner, banner_title, banner_label,
                raw_mode, crf, translate_ai, sub_box, sub_cover,
-               use_ocr, ocr_region, gpu_encode):
+               use_ocr, ocr_region, gpu_encode, ocr_top_line=False):
     """Dung Options tu cac o tren giao dien (dung chung cho ca chay full va 2 buoc)."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -159,6 +159,7 @@ def _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
         banner_label=banner_label.strip(),
         raw_mode=raw_mode, crf=int(crf), translate_ai=translate_ai,
         ocr_region=float(ocr_region), gpu_encode=gpu_encode,
+        ocr_top_line=ocr_top_line,
     )
     if unique:
         apply_unique_preset(opts)
@@ -172,7 +173,8 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          seo_style="normal", brand="", promo="", subtitle_only=False,
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
          raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
-         use_ocr=True, ocr_region=0.60, gpu_encode=True, progress=gr.Progress()):
+         use_ocr=True, ocr_region=0.60, gpu_encode=True,
+         ocr_top_line=False, progress=gr.Progress()):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     opts = _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                       keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
@@ -180,7 +182,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
                       seo, seo_file, seo_ai, gemini_model, seo_style, brand, promo,
                       subtitle_only, hook_secs, banner, banner_title, banner_label,
                       raw_mode, crf, translate_ai, sub_box, sub_cover, use_ocr,
-                      ocr_region, gpu_encode)
+                      ocr_region, gpu_encode, ocr_top_line)
     # Tach nhieu link (moi dong 1 link)
     links = [ln.strip() for ln in url.splitlines() if ln.strip()]
 
@@ -269,7 +271,8 @@ def _run_translate(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub
                    seo_style="normal", brand="", promo="", subtitle_only=False,
                    hook_secs=3.0, banner=False, banner_title="", banner_label="",
                    raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
-                   use_ocr=True, ocr_region=0.60, gpu_encode=True, progress=gr.Progress()):
+                   use_ocr=True, ocr_region=0.60, gpu_encode=True,
+                   ocr_top_line=False, progress=gr.Progress()):
     """BUOC 1 (2 buoc): chi dich -> tra ban dich de sua tay + cot chu Trung doi chieu +
     goi y title thanh tren (neu bat banner). Outputs: [tl_edit, tl_ref, tl_continue,
     tl_name, out_log, banner_title]."""
@@ -279,7 +282,7 @@ def _run_translate(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub
                       seo, seo_file, seo_ai, gemini_model, seo_style, brand, promo,
                       subtitle_only, hook_secs, banner, banner_title, banner_label,
                       raw_mode, crf, translate_ai, sub_box, sub_cover, use_ocr,
-                      ocr_region, gpu_encode)
+                      ocr_region, gpu_encode, ocr_top_line)
     links = [ln.strip() for ln in (url or "").splitlines() if ln.strip()]
     nm = (name or "").strip() or "video1"
     buf = io.StringIO()
@@ -325,8 +328,25 @@ def _run_translate(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub
            title_upd)
 
 
-def _run_resume(name, edited_text, banner_title="", progress=gr.Progress()):
-    """BUOC 2 (2 buoc): doc ban dich + title da sua -> ghep video. Outputs nhu _run."""
+def _run_resume(name, edited_text,
+                model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
+                keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
+                grade, mirror, speed, normalize,
+                trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
+                seo_style="normal", brand="", promo="", subtitle_only=False,
+                hook_secs=3.0, banner=False, banner_title="", banner_label="",
+                raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
+                use_ocr=True, ocr_region=0.60, gpu_encode=True, ocr_top_line=False,
+                progress=gr.Progress()):
+    """BUOC 2 (2 buoc): doc ban dich da sua + OPTION MOI tu giao dien -> ghep video
+    (KHONG dich lai). Bam lai nhieu lan voi ti le/option khac de tao lai. Outputs nhu _run."""
+    opts = _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
+                      keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
+                      grade, mirror, speed, normalize, trim_silence, hook, auto_hook, cta,
+                      seo, seo_file, seo_ai, gemini_model, seo_style, brand, promo,
+                      subtitle_only, hook_secs, banner, banner_title, banner_label,
+                      raw_mode, crf, translate_ai, sub_box, sub_cover, use_ocr,
+                      ocr_region, gpu_encode, ocr_top_line)
     nm = (name or "").strip()
     buf = io.StringIO()
     state = {"video": None, "files": [], "seo": ""}
@@ -337,7 +357,7 @@ def _run_resume(name, edited_text, banner_title="", progress=gr.Progress()):
                 if not nm:
                     print("Chua co ban dich. Hay bam 'Buoc 1: Dich truoc' truoc da.")
                     return
-                out = resume_build(nm, edited_text, banner_title)
+                out = resume_build(nm, edited_text, banner_title, new_opts=opts)
                 if out:
                     state["video"] = str(out)
                     state["files"].append(str(out))
@@ -548,9 +568,10 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 sub_box = gr.Checkbox(value=True, label="⬜ Phụ đề chữ ĐEN nền TRẮNG (bỏ tick = chữ trắng viền đen)")
                 sub_cover = gr.Checkbox(value=True, label="🌫️ Làm MỜ dải đáy che phụ đề Trung gốc + đặt phụ đề Việt lên (chống lộ reup, nhìn tự nhiên)")
                 use_ocr = gr.Checkbox(value=True, label="📖 Dịch theo CHỮ trên video (OCR) — bắt đúng phụ đề Trung cháy sẵn. BỎ TICK nếu video KHÔNG có chữ → dịch theo âm thanh")
-                ocr_region = gr.Slider(0.30, 0.80, value=0.80, step=0.02,
-                    label="↕️ Vùng quét chữ OCR (kéo TRÁI = quét rộng/cả màn hình nếu chữ nằm CAO; PHẢI = chỉ quét đáy)",
-                    info="Mặc định 0.80 = quét 20% đáy (né watermark cột dọc bên lề). Chữ nằm cao như video phỏng vấn → kéo về 0.40–0.45. Luôn chỉ lấy dòng chữ THẤP NHẤT nên không lo đọc nhầm chữ trên cao.")
+                ocr_region = gr.Slider(0.30, 0.85, value=0.60, step=0.02,
+                    label="↕️ Vùng quét chữ OCR (kéo TRÁI = quét rộng/cao hơn; PHẢI = chỉ quét sát đáy)",
+                    info="Mặc định 0.60 = quét từ 60% xuống (bắt được phụ đề nằm cao ~70% của video drama dọc). Đã có bộ lọc chữ rác (theo đường phụ đề + canh giữa) nên quét rộng vẫn sạch. Phụ đề sát đáy → có thể tăng lên 0.75–0.80 cho nhanh.")
+                ocr_top_line = gr.Checkbox(value=False, label="🔝 Bắt TITLE chữ Trung đầu video — quét CẢ KHUNG ~2 giây đầu, hiện MỌI dòng bắt được ở mục [Fn] để bạn GIỮ title, gõ '-' ẩn dòng thừa. Dịch + che + đặt chữ Việt lên")
                 subtitle_only = gr.Checkbox(value=True, label="🎯 CHỈ phụ đề Việt — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
                 raw_mode = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
                 keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (Demucs, lâu hơn) — chỉ khi CÓ lồng tiếng")
@@ -619,7 +640,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                                             lines=16, interactive=False, elem_id="dich_ref")
                         tl_edit = gr.Textbox(label="✏️ Bản dịch tiếng Việt — SỬA TRỰC TIẾP rồi bấm Bước 2",
                                              lines=16, interactive=True, elem_id="dich_edit")
-                    tl_continue = gr.Button("▶ Bước 2: Tiếp tục ghép video", variant="primary", visible=False)
+                    tl_continue = gr.Button("▶ Bước 2: Ghép video (đổi tỉ lệ/option rồi bấm LẠI để tạo lại — không dịch lại)",
+                                            variant="primary", visible=False)
 
                 run_btn = gr.Button("▶ Chạy (dịch + ghép thẳng vào video)", variant="primary")
             with gr.Column(scale=1):
@@ -773,12 +795,11 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     banner.change(lambda v: (gr.update(visible=v), gr.update(visible=v)),
                   inputs=[banner], outputs=[banner_title, banner_label])
 
-    # Chon ti le 16:9 (video ngang) -> tu dong bat banner + hien 2 o chu.
-    # Ti le khac -> khong dong cham (de nguoi dung tu quyet).
+    # Chon ti le 16:9 (video ngang) -> tu dong BAT banner + hien 2 o chu.
+    # Ti le 9:16 / 1:1 (doc/vuong) -> TU TAT banner (banner chi danh cho video ngang).
     def _aspect_banner(asp):
-        if asp == "16:9":
-            return gr.update(value=True), gr.update(visible=True), gr.update(visible=True)
-        return gr.update(), gr.update(), gr.update()
+        on = (asp == "16:9")
+        return (gr.update(value=on), gr.update(visible=on), gr.update(visible=on))
     aspect.change(_aspect_banner, inputs=[aspect],
                   outputs=[banner, banner_title, banner_label])
 
@@ -820,7 +841,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
                 gr.State("normal"), gr.State(""), gr.State(""), subtitle_only,
                 hook_secs, banner, banner_title, banner_label, raw_mode, crf,
-                translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region, gpu_encode],
+                translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region, gpu_encode,
+                ocr_top_line],
         outputs=[out_video, out_files, out_seo, out_log],
         show_progress_on=[prog_area],
     ).then(
@@ -834,7 +856,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     trim_silence, hook, auto_hook, cta, seo, seo_file, seo_ai, gemini_model,
                     gr.State("normal"), gr.State(""), gr.State(""), subtitle_only,
                     hook_secs, banner, banner_title, banner_label, raw_mode, crf,
-                    translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region, gpu_encode]
+                    translate_ai_cb, sub_box, sub_cover, use_ocr, ocr_region, gpu_encode,
+                    ocr_top_line]
     tl_btn.click(
         _lock_step1, outputs=_run_chain_btns,
     ).then(
@@ -845,12 +868,15 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     ).then(
         _unlock_all, outputs=_run_chain_btns,
     )
+    # Buoc 2 nhan ban dich da luu + OPTION MOI tu giao dien (bo url/name/batch khoi _step_inputs)
+    # -> doi ti le/grade/giong... roi bam lai de TAO LAI video, KHONG dich lai.
+    _resume_inputs = [tl_name, tl_edit] + _step_inputs[2:13] + _step_inputs[14:]
     tl_continue.click(
         _lock_step2, outputs=_run_chain_btns,
         js="() => window.scrollTo({top: 0, behavior: 'smooth'})",
     ).then(
         _run_resume,
-        inputs=[tl_name, tl_edit, banner_title],
+        inputs=_resume_inputs,
         outputs=[out_video, out_files, out_seo, out_log],
         show_progress_on=[prog_area],
     ).then(
