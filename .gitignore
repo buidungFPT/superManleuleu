@@ -1,5 +1,7 @@
 # Moi truong ao + thu vien (tai lai bang: pip install -r requirements.txt)
 .venv/
+.venv-linux/
+.tools/
 venv/
 env/
 
@@ -17,8 +19,8 @@ output/
 *.mp3
 *.srt
 *.png
-
-# Model AI tai ve
+t
+# Model AI tai veAff
 *.th
 *.pt
 *.bin

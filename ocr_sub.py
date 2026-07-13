@@ -76,13 +76,31 @@ def _is_watermark(txt):
     return any(p in txt for p in _WATERMARK_PHRASES)
 
 
+def _pick_dialogue_cluster(items, line_h):
+    """Tu list [(box, txt)] -> tra CUM CHU (list [(box,txt)]) co NHIEU KY TU NHAT = dong thoai.
+    Gom cac o thanh dai ngang (cy gan nhau <=1.8 chieu cao dong), chon dai nhieu chu nhat.
+    Thay vi lay cum THAP NHAT (de bat nham nhan/bao bi san pham nam DUOI phu de)."""
+    def _cy(box):
+        return sum(p[1] for p in box) / 4.0
+    ordered = sorted(items, key=lambda it: _cy(it[0]))
+    clusters = []
+    for box, txt in ordered:
+        if clusters and abs(_cy(box) - _cy(clusters[-1][-1][0])) <= 1.8 * line_h:
+            clusters[-1].append((box, txt))
+        else:
+            clusters.append([(box, txt)])
+    # nhieu ky tu nhat = dong thoai; hoa nhau -> uu tien cum THAP hon (gan day)
+    return max(clusters, key=lambda c: (sum(len(_norm(t)) for _, t in c),
+                                        max(_cy(b) for b, _ in c)))
+
+
 def _join_line(res, min_conf, drop=()):
-    """Gop o chu OCR thanh 1 dong. CHI lay cum chu THAP NHAT (phu de o day),
+    """Gop o chu OCR thanh 1 dong. Lay DONG PHU DE CHINH (cum nhieu chu nhat = dong thoai),
     bo chu/do hoa nam cao hon (man hinh dien thoai, logo, ti so...), dong it chu Han,
     va cac dong watermark/canh bao co dinh (drop = text xuat hien o hau het khung)."""
     if not res:
         return ""
-    items = [(box, txt, conf) for (box, txt, conf) in res
+    items = [(box, txt) for (box, txt, conf) in res
              if conf >= min_conf and txt.strip() and _is_chinese_line(txt)
              and _norm(txt) not in drop and not _is_watermark(txt)]
     if not items:
@@ -94,14 +112,12 @@ def _join_line(res, min_conf, drop=()):
     def cx(box):
         return sum(p[0] for p in box) / 4.0
 
-    # Phu de luon o DUOI CUNG -> chi giu cac o gan o thap nhat (trong ~1.8 chieu cao dong).
-    # Loai bo chu do hoa nam cao hon trong vung quet.
-    max_cy = max(cy(b) for b, _, _ in items)
-    line_h = max(_box_h(b) for b, _, _ in items) or 20
-    items = [it for it in items if cy(it[0]) >= max_cy - 1.8 * line_h]
-
-    items.sort(key=lambda it: (round(cy(it[0]) / 20), cx(it[0])))
-    return "".join(t.strip() for _, t, _ in items)
+    # KHOA vao dong phu de chinh (cum nhieu chu nhat) thay vi cum thap nhat
+    # -> khong bat nham nhan/bao bi san pham nam thap hon phu de.
+    line_h = max(_box_h(b) for b, _ in items) or 20
+    best = _pick_dialogue_cluster(items, line_h)
+    best.sort(key=lambda it: (round(cy(it[0]) / 20), cx(it[0])))
+    return "".join(t.strip() for _, t in best)
 
 
 def _watermark_texts(ocr_frames, min_conf, frac=0.55):
@@ -558,16 +574,14 @@ def _bottom_band(res, min_conf, drop, crop_top, sc):
     cx = tam ngang (de loc chu LECH BEN = chu nen/nhan san pham, khong phai phu de)."""
     if not res:
         return None
-    items = [box for box, txt, conf in res
+    items = [(box, txt) for box, txt, conf in res
              if conf >= min_conf and txt.strip() and _is_chinese_line(txt)
              and _norm(txt) not in drop and not _is_watermark(txt)]
     if not items:
         return None
-    def cy(box):
-        return sum(p[1] for p in box) / 4.0
-    max_cy = max(cy(b) for b in items)
-    line_h = max(_box_h(b) for b in items) or 20
-    cluster = [b for b in items if cy(b) >= max_cy - 1.8 * line_h]
+    line_h = max(_box_h(b) for b, _ in items) or 20
+    # KHOA vao dong phu de chinh (cum nhieu chu nhat) thay vi cum thap nhat
+    cluster = [b for b, _ in _pick_dialogue_cluster(items, line_h)]
     ys = [p[1] for b in cluster for p in b]
     xs = [p[0] for b in cluster for p in b]
     y0, y1 = min(ys) / sc + crop_top, max(ys) / sc + crop_top

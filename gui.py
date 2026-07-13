@@ -347,16 +347,26 @@ def _run_resume(name, edited_text,
                       subtitle_only, hook_secs, banner, banner_title, banner_label,
                       raw_mode, crf, translate_ai, sub_box, sub_cover, use_ocr,
                       ocr_region, gpu_encode, ocr_top_line)
-    nm = (name or "").strip()
+    # gr.State co the bi dinh gr.update() (dict) hoac bi mat khi reload -> coi nhu rong
+    if isinstance(name, dict):
+        name = ""
+    nm = (name or "").strip() or "video1"
+    # Neu ten khong ung voi ban dich da luu -> lay ban dich (state.json) moi nhat
+    if not (WORK / nm / "state.json").exists():
+        cands = sorted(WORK.glob("*/state.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        if cands:
+            nm = cands[0].parent.name
     buf = io.StringIO()
     state = {"video": None, "files": [], "seo": ""}
 
     def worker():
         try:
             with redirect_stdout(buf), redirect_stderr(buf):
-                if not nm:
-                    print("Chua co ban dich. Hay bam 'Buoc 1: Dich truoc' truoc da.")
+                if not (WORK / nm / "state.json").exists():
+                    print("Chua co ban dich da luu. Hay bam 'Buoc 1: Dich truoc' truoc da.")
                     return
+                print(f"Ghep video tu ban dich: {nm}")
                 out = resume_build(nm, edited_text, banner_title, new_opts=opts)
                 if out:
                     state["video"] = str(out)
@@ -568,7 +578,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 sub_box = gr.Checkbox(value=True, label="⬜ Phụ đề chữ ĐEN nền TRẮNG (bỏ tick = chữ trắng viền đen)")
                 sub_cover = gr.Checkbox(value=True, label="🌫️ Làm MỜ dải đáy che phụ đề Trung gốc + đặt phụ đề Việt lên (chống lộ reup, nhìn tự nhiên)")
                 use_ocr = gr.Checkbox(value=True, label="📖 Dịch theo CHỮ trên video (OCR) — bắt đúng phụ đề Trung cháy sẵn. BỎ TICK nếu video KHÔNG có chữ → dịch theo âm thanh")
-                ocr_region = gr.Slider(0.30, 0.85, value=0.60, step=0.02,
+                ocr_region = gr.Slider(0.30, 0.85, value=0.50, step=0.02,
                     label="↕️ Vùng quét chữ OCR (kéo TRÁI = quét rộng/cao hơn; PHẢI = chỉ quét sát đáy)",
                     info="Mặc định 0.60 = quét từ 60% xuống (bắt được phụ đề nằm cao ~70% của video drama dọc). Đã có bộ lọc chữ rác (theo đường phụ đề + canh giữa) nên quét rộng vẫn sạch. Phụ đề sát đáy → có thể tăng lên 0.75–0.80 cho nhanh.")
                 ocr_top_line = gr.Checkbox(value=False, label="🔝 Bắt TITLE chữ Trung đầu video — quét CẢ KHUNG ~2 giây đầu, hiện MỌI dòng bắt được ở mục [Fn] để bạn GIỮ title, gõ '-' ẩn dòng thừa. Dịch + che + đặt chữ Việt lên")
@@ -678,18 +688,19 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 with gr.Row():
                     a_preview_btn = gr.Button("🔊 Nghe thử giọng")
                     a_preview_audio = gr.Audio(label="Mẫu giọng", interactive=False)
-                a_sub = gr.Checkbox(value=True, label="📝 Hiện phụ đề tiếng Việt (tắt nếu sợ che sản phẩm)")
+                a_sub = gr.Checkbox(value=False, label="📝 Hiện phụ đề tiếng Việt (tắt nếu sợ che sản phẩm)")
                 a_sub_only = gr.Checkbox(value=False, label="🎯 CHỈ phụ đề — giữ nguyên tiếng + nhạc gốc (không lồng tiếng)")
-                a_raw = gr.Checkbox(value=False, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất)")
+                a_raw = gr.Checkbox(value=True, label="🔇 GIỮ NGUYÊN GỐC — KHÔNG lồng tiếng / phụ đề / hook, giữ nhạc gốc (nhanh nhất). Vẫn lật ngược + gắn tên shop.")
                 with gr.Row():
                     a_aspect = gr.Dropdown(["9:16", "16:9", "1:1"], value="9:16", label="Tỉ lệ khung")
-                    a_quality = gr.Dropdown(choices=QUALITIES, value=1080, label="Độ phân giải")
-                a_brand = gr.Textbox(label="🏷️ Tên shop / @handle (hiện góc trên trái suốt video)", placeholder="@ShopCuaBan")
+                    a_quality = gr.Dropdown(choices=QUALITIES, value=2160, label="Độ phân giải")
+                a_brand = gr.Textbox(label="🏷️ Tên shop / @handle (hiện góc trên trái suốt video)", value="LAH Official")
                 a_promo = gr.Textbox(label="💰 Giá / khuyến mãi (hiện nổi bật, để trống nếu không)", placeholder="Chỉ 99k")
                 a_cta = gr.Textbox(label="🛒 CTA cuối video", value="Bấm giỏ hàng góc dưới bên trái 🛒")
                 a_delogo = gr.Textbox(label="🚫 Che chữ/giá Trung (x:y:w:h, nhiều ô cách bằng ;)",
                                       placeholder="20:30:150:60;500:1100:200:80")
                 a_keep_music = gr.Checkbox(value=False, label="Giữ nhạc nền gốc (chậm hơn)")
+                a_mirror = gr.Checkbox(value=True, label="🔄 Lật ngược video (khác bản gốc mạnh, chống trùng) — LƯU Ý: chữ/số trên bao bì sẽ bị ngược")
                 a_batch = gr.Number(value=0, precision=0, label="Batch: số video nếu link là KÊNH (0 = theo số link dán)")
                 a_run_btn = gr.Button("▶ Tạo video affiliate", variant="primary")
             with gr.Column(scale=1):
@@ -830,9 +841,11 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 gr.update(value=_BTN_STEP2, interactive=True))
 
     # Nut Chay: khoa 3 nut + cuon len dau -> chay -> mo lai 3 nut
+    # (js= cuon trang tach RIENG: gan js vao click co .then gay bug Gradio
+    #  "Parameter `interrupted` is not a valid keyword argument")
+    run_btn.click(None, js="() => window.scrollTo({top: 0, behavior: 'smooth'})")
     run_btn.click(
         _lock_run, outputs=_run_chain_btns,
-        js="() => window.scrollTo({top: 0, behavior: 'smooth'})",
     ).then(
         _run,
         inputs=[url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
@@ -870,10 +883,10 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
     )
     # Buoc 2 nhan ban dich da luu + OPTION MOI tu giao dien (bo url/name/batch khoi _step_inputs)
     # -> doi ti le/grade/giong... roi bam lai de TAO LAI video, KHONG dich lai.
-    _resume_inputs = [tl_name, tl_edit] + _step_inputs[2:13] + _step_inputs[14:]
+    _resume_inputs = [name, tl_edit] + _step_inputs[2:13] + _step_inputs[14:]
+    tl_continue.click(None, js="() => window.scrollTo({top: 0, behavior: 'smooth'})")
     tl_continue.click(
         _lock_step2, outputs=_run_chain_btns,
-        js="() => window.scrollTo({top: 0, behavior: 'smooth'})",
     ).then(
         _run_resume,
         inputs=_resume_inputs,
@@ -889,7 +902,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
         inputs=[a_url, a_name, gr.State("medium"), a_voice, gr.State(0), gr.State(0),
                 gr.State(False), a_sub, gr.State(12), a_keep_music, gr.State(0.55),
                 gr.State(0.0), a_delogo, a_batch, gr.State(True), a_aspect,
-                a_quality, gr.State(0), gr.State(False), gr.State(False), gr.State(1.0),
+                a_quality, gr.State(0), gr.State(False), a_mirror, gr.State(1.0),
                 gr.State(True), gr.State(True), gr.State(""), gr.State(True), a_cta,
                 gr.State(True), gr.State(False), gr.State(True), gr.State(""),
                 gr.State("affiliate"), a_brand, a_promo, a_sub_only,

@@ -1397,11 +1397,31 @@ def _banner_block(text, W):
 
 
 def _find_font():
-    """Tim 1 font he thong ho tro tieng Viet."""
+    """Tim 1 font he thong ho tro tieng Viet (Windows + Linux/Mac)."""
+    # Windows
     for f in ("arialbd.ttf", "arial.ttf", "segoeui.ttf", "tahoma.ttf"):
         p = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / f
         if p.exists():
             return p
+    # Linux/Mac: cac font pho bien co du chu tieng Viet
+    for p in (Path.home() / ".local/share/fonts/BeVietnamPro-SemiBold.ttf",
+              Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+              Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+              Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+              Path("/Library/Fonts/Arial.ttf")):
+        if p.exists():
+            return p
+    # Cuoi cung: hoi fontconfig (Linux/Mac)
+    try:
+        import shutil
+        if shutil.which("fc-match"):
+            out = subprocess.run(["fc-match", "-f", "%{file}", "sans:lang=vi"],
+                                 capture_output=True, text=True, timeout=5)
+            cand = Path(out.stdout.strip())
+            if out.returncode == 0 and cand.exists():
+                return cand
+    except Exception:
+        pass
     return None
 
 
@@ -1684,6 +1704,12 @@ def _phase_translate(url, name, opts: Options):
         opts.sub = False
         opts.sub_cover = False     # giu nguyen 100% -> khong lam mo day
         opts.auto_hook = False
+        # GIU NGUYEN GOC = bo overlay chu (hook/cta/promo/banner), NHUNG GIU ten shop (brand)
+        # de gan thuong hieu goc tren. Van toi uu hinh (crop/scale/mirror/grade) + xoa logo.
+        opts.hook = ""
+        opts.cta = ""
+        opts.promo = ""
+        opts.banner = False
         opts.trim_silence = False
         out_path = OUTPUT / f"{name}.mp4"
         mux(video, None, None, out_path, opts, 0.0)

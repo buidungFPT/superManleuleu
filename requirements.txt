@@ -3,13 +3,16 @@ faster-whisper
 edge-tts
 deep-translator
 srt
+# OCR doc phu de Trung chay san tren hinh (de che dung cho + bat dung chu)
+rapidocr_onnxruntime
+opencv-python-headless
 nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
 # Giu nhac nen goc
 demucs
 soundfile
 torch
-# Giao dien web
-gradio
+# Giao dien web (ghim <6: ban 6.x loi 'interrupted' khi submit)
+gradio<6
 # SEO bang AI (tuy chon - can GEMINI_API_KEY)
 google-genai
