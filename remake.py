@@ -122,6 +122,7 @@ class Options:
     # --- Affiliate ---
     brand: str = ""               # ten shop/@handle, hien nho o goc xuyen suot video
     promo: str = ""               # chu gia/khuyen mai, vd "Chi 99k", "Giam 50%"
+    product_info: str = ""        # thong tin san pham, hien chu vang GIUA khung xuyen suot video
     # --- Banner kieu "review phim" (cho video NGANG 16:9) ---
     banner: bool = False          # chen 2 thanh mau tren/duoi (letterbox) + chu
     banner_title: str = ""        # chu thanh TREN (title giat tit). De trong = khong hien
@@ -1457,7 +1458,7 @@ def post_process(in_path, out_path, opts, trim_start):
     H = H or 1280
 
     vparts, need = [], []
-    if opts.hook or opts.cta or opts.brand or opts.promo or opts.banner:
+    if opts.hook or opts.cta or opts.brand or opts.promo or opts.product_info or opts.banner:
         font = _find_font()
         if font:
             import shutil
@@ -1509,12 +1510,20 @@ def post_process(in_path, out_path, opts, trim_start):
                           "box=1:boxcolor=red@0.55:boxborderw=14:x=(w-text_w)/2:y=h*0.26")
             need.append("promo")
         if opts.brand:
-            # ten shop nho o goc tren trai, hien suot video
+            # ten shop nho o goc tren trai; ha xuong ~11% + le 7% de khong bi UI top TikTok che
             (workdir / "brand.txt").write_text(_safe_draw(opts.brand), encoding="utf-8")
             fs = int(H * 0.030)
             vparts.append(f"drawtext=fontfile=font.ttf:textfile=brand.txt:fontsize={fs}:"
-                          "fontcolor=white@0.9:borderw=2:bordercolor=black:x=20:y=20")
+                          "fontcolor=white@0.9:borderw=2:bordercolor=black:x=w*0.07:y=h*0.11")
             need.append("brand")
+        if opts.product_info:
+            # thong tin san pham: chu vang nen mo, GIUA khung, hien suot video
+            (workdir / "pinfo.txt").write_text(_safe_draw(_wrap(opts.product_info, 22)), encoding="utf-8")
+            fs = int(H * 0.032)
+            vparts.append(f"drawtext=fontfile=font.ttf:textfile=pinfo.txt:fontsize={fs}:"
+                          "fontcolor=yellow:borderw=1:bordercolor=black:"
+                          "box=1:boxcolor=black@0.5:boxborderw=14:x=(w-text_w)/2:y=(h-text_h)/2")
+            need.append("pinfo")
     need_speed = abs(opts.speed - 1.0) > 0.001
     if need_speed:
         vparts.append(f"setpts=PTS/{opts.speed:.4f}")
@@ -1545,7 +1554,7 @@ def mux(video, audio_wav, srt_path, out_path, opts, trim_start=0.0):
 
     # Co can hau ky (cat lang/hook/cta/brand/promo/speed) khong?
     need_post = (trim_start > 0.01 or opts.hook or opts.cta or opts.brand or opts.promo
-                 or opts.banner or abs(opts.speed - 1.0) > 0.001)
+                 or opts.product_info or opts.banner or abs(opts.speed - 1.0) > 0.001)
     target = (workdir / "base.mp4") if need_post else out_path
 
     # audio_wav=None -> giu nguyen am thanh goc cua video (che do chi phu de)

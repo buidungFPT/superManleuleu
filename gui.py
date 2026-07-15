@@ -138,7 +138,7 @@ def _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                seo_style, brand, promo, subtitle_only,
                hook_secs, banner, banner_title, banner_label,
                raw_mode, crf, translate_ai, sub_box, sub_cover,
-               use_ocr, ocr_region, gpu_encode, ocr_top_line=False):
+               use_ocr, ocr_region, gpu_encode, ocr_top_line=False, product_info=""):
     """Dung Options tu cac o tren giao dien (dung chung cho ca chay full va 2 buoc)."""
     scale = resolve_scale(aspect, int(quality)) if (aspect and int(quality)) else ""
     opts = Options(
@@ -159,7 +159,7 @@ def _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
         banner_label=banner_label.strip(),
         raw_mode=raw_mode, crf=int(crf), translate_ai=translate_ai,
         ocr_region=float(ocr_region), gpu_encode=gpu_encode,
-        ocr_top_line=ocr_top_line,
+        ocr_top_line=ocr_top_line, product_info=product_info.strip(),
     )
     if unique:
         apply_unique_preset(opts)
@@ -174,7 +174,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
          hook_secs=3.0, banner=False, banner_title="", banner_label="",
          raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
          use_ocr=True, ocr_region=0.60, gpu_encode=True,
-         ocr_top_line=False, progress=gr.Progress()):
+         ocr_top_line=False, product_info="", progress=gr.Progress()):
     """Chay pipeline, gom log lai tra ve cho giao dien."""
     opts = _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                       keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
@@ -182,7 +182,7 @@ def _run(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size
                       seo, seo_file, seo_ai, gemini_model, seo_style, brand, promo,
                       subtitle_only, hook_secs, banner, banner_title, banner_label,
                       raw_mode, crf, translate_ai, sub_box, sub_cover, use_ocr,
-                      ocr_region, gpu_encode, ocr_top_line)
+                      ocr_region, gpu_encode, ocr_top_line, product_info)
     # Tach nhieu link (moi dong 1 link)
     links = [ln.strip() for ln in url.splitlines() if ln.strip()]
 
@@ -696,6 +696,7 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                     a_quality = gr.Dropdown(choices=QUALITIES, value=2160, label="Độ phân giải")
                 a_brand = gr.Textbox(label="🏷️ Tên shop / @handle (hiện góc trên trái suốt video)", value="LAH Official")
                 a_promo = gr.Textbox(label="💰 Giá / khuyến mãi (hiện nổi bật, để trống nếu không)", placeholder="Chỉ 99k")
+                a_product_info = gr.Textbox(label="ℹ️ Thông tin sản phẩm (chữ vàng GIỮA khung, hiện suốt video)", placeholder="Combo 3 quần short - Chỉ 99k - Freeship")
                 a_cta = gr.Textbox(label="🛒 CTA cuối video", value="Bấm giỏ hàng góc dưới bên trái 🛒")
                 a_delogo = gr.Textbox(label="🚫 Che chữ/giá Trung (x:y:w:h, nhiều ô cách bằng ;)",
                                       placeholder="20:30:150:60;500:1100:200:80")
@@ -908,7 +909,8 @@ with gr.Blocks(title="Remake Video Trung -> Viet") as demo:
                 gr.State("affiliate"), a_brand, a_promo, a_sub_only,
                 gr.State(3.0), gr.State(False), gr.State(""), gr.State(""),
                 a_raw, gr.State(23), gr.State(True), gr.State(True),
-                gr.State(False), gr.State(False)],
+                gr.State(False), gr.State(False),
+                gr.State(0.60), gr.State(True), gr.State(False), a_product_info],
         outputs=[a_video, a_files, a_seo, a_log],
         show_progress_on=[a_prog],
     )
