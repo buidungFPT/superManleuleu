@@ -1,0 +1,46 @@
+# Moi truong ao + thu vien (tai lai bang: pip install -r requirements.txt)
+.venv/
+.venv-linux/
+.tools/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# File sinh ra khi chay tool (video, audio tam, model cache)
+work/
+output/
+*.mp4
+*.wav
+*.mp3
+*.srt
+*.png
+t
+# Model AI tai veAff
+*.th
+*.pt
+*.bin
+
+# Nhat ky chay qua dem
+log_qua_dem.txt
+log*.txt
+
+# Log tam cua GUI (chay nen)
+*.log
+_gui_out.log
+_gui_err.log
+
+# Cookie trinh duyet (NHAY CAM - khong day len git)
+cookies.txt
+*.cookies.txt
+
+# He dieu hanh / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env 
