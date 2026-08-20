@@ -329,7 +329,7 @@ def _run_translate(url, name, model, voice, rate_pct, pitch_hz, auto_gender, sub
            title_upd)
 
 
-def _run_resume(name, edited_text,
+def _run_resume(url, name, edited_text,
                 model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                 keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
                 grade, mirror, speed, normalize,
@@ -339,8 +339,9 @@ def _run_resume(name, edited_text,
                 raw_mode=False, crf=23, translate_ai=True, sub_box=True, sub_cover=False,
                 use_ocr=True, ocr_region=0.60, gpu_encode=True, ocr_top_line=False,
                 source_lang="zh", progress=gr.Progress()):
-    """BUOC 2 (2 buoc): doc ban dich da sua + OPTION MOI tu giao dien -> ghep video
-    (KHONG dich lai). Bam lai nhieu lan voi ti le/option khac de tao lai. Outputs nhu _run."""
+    """BUOC 2 (2 buoc): doc ban dich da sua + OPTION MOI tu giao dien -> ghep video.
+    Neu chua co state.json nhung co link + ban dich [n], chi OCR/Whisper lay timing roi ghep,
+    KHONG dich lai. Bam lai nhieu lan voi ti le/option khac de tao lai. Outputs nhu _run."""
     opts = _make_opts(model, voice, rate_pct, pitch_hz, auto_gender, sub, sub_size,
                       keep_music, music_vol, crop, delogo, unique, aspect, quality, fps,
                       grade, mirror, speed, normalize, trim_silence, hook, auto_hook, cta,
@@ -352,8 +353,11 @@ def _run_resume(name, edited_text,
     if isinstance(name, dict):
         name = ""
     nm = (name or "").strip() or "video1"
-    # Neu ten khong ung voi ban dich da luu -> lay ban dich (state.json) moi nhat
-    if not (WORK / nm / "state.json").exists():
+    links = [line.strip() for line in (url or "").splitlines() if line.strip()]
+    has_supplied_translation = bool(re.search(r"^\s*\[\d+\]\s?\S", edited_text or "", re.MULTILINE))
+    # Chi fallback sang state moi nhat khi khong du du lieu de tu chuan bi dung video dang nhap.
+    if (not (WORK / nm / "state.json").exists()
+            and not (links and has_supplied_translation)):
         cands = sorted(WORK.glob("*/state.json"),
                        key=lambda p: p.stat().st_mtime, reverse=True)
         if cands:
@@ -365,8 +369,23 @@ def _run_resume(name, edited_text,
         try:
             with redirect_stdout(buf), redirect_stderr(buf):
                 if not (WORK / nm / "state.json").exists():
-                    print("Chua co ban dich da luu. Hay bam 'Buoc 1: Dich truoc' truoc da.")
-                    return
+                    if not links:
+                        print("Chua co du lieu da luu. Hay nhap link video de Buoc 2 lay timing.")
+                        return
+                    if not has_supplied_translation:
+                        print("Ban dich phai co dang [1] noi dung, [2] noi dung... de ghep dung timing.")
+                        return
+                    if len(links) > 1:
+                        print("Che do ghep tu ban dich co san chi dung link DAU TIEN.")
+                    print("Chua co timing da luu -> tai video va doc timing (bo qua dich AI/Google)...")
+                    prepared = translate_only(
+                        links[0], nm, opts, supplied_translation=edited_text)
+                    if prepared.get("status") == "done":
+                        out_path = prepared.get("out_path")
+                        if out_path:
+                            state["video"] = out_path
+                            state["files"].append(out_path)
+                        return
                 print(f"Ghep video tu ban dich: {nm}")
                 out = resume_build(nm, edited_text, banner_title, new_opts=opts)
                 if out:
@@ -654,7 +673,7 @@ with gr.Blocks(title="Remake Video đa ngôn ngữ -> Việt") as demo:
                     gr.Markdown("*Chèn 2 thanh vàng trên/dưới như ảnh review phim. Cả 2 đều TÙY CHỌN — không tick thì không hiện.*")
                     banner = gr.Checkbox(value=True, label="Bật banner 2 thanh trên/dưới")
                     banner_title = gr.Textbox(label="Chữ thanh TRÊN — title giật tít (để trống + bật AI SEO → tự lấy title)", value="", visible=True)
-                    banner_label = gr.Textbox(label="Chữ thanh DƯỚI — nhãn kênh cố định (sửa được)", value="Mỗi Ngày Một Chuyện", visible=True)
+                    banner_label = gr.Textbox(label="Chữ thanh DƯỚI — nhãn kênh cố định (sửa được)", value="Muôn Màu Muôn Vẻ", visible=True)
 
                 with gr.Accordion("✏️ Sửa bản dịch trước khi ghép (2 bước)", open=True):
                     gr.Markdown(
@@ -669,7 +688,7 @@ with gr.Blocks(title="Remake Video đa ngôn ngữ -> Việt") as demo:
                         tl_edit = gr.Textbox(label="✏️ Bản dịch tiếng Việt — SỬA TRỰC TIẾP rồi bấm Bước 2",
                                              lines=16, interactive=True, elem_id="dich_edit")
                     tl_continue = gr.Button("▶ Bước 2: Ghép video (đổi tỉ lệ/option rồi bấm LẠI để tạo lại — không dịch lại)",
-                                            variant="primary", visible=False)
+                                            variant="primary", visible=True)
 
                 run_btn = gr.Button("▶ Chạy (dịch + ghép thẳng vào video)", variant="primary")
             with gr.Column(scale=1):
@@ -902,7 +921,7 @@ with gr.Blocks(title="Remake Video đa ngôn ngữ -> Việt") as demo:
     )
     # Buoc 2 nhan ban dich da luu + OPTION MOI tu giao dien (bo url/name/batch khoi _step_inputs)
     # -> doi ti le/grade/giong... roi bam lai de TAO LAI video, KHONG dich lai.
-    _resume_inputs = [name, tl_edit] + _step_inputs[2:13] + _step_inputs[14:]
+    _resume_inputs = [url, name, tl_edit] + _step_inputs[2:13] + _step_inputs[14:]
     tl_continue.click(None, js="() => window.scrollTo({top: 0, behavior: 'smooth'})")
     tl_continue.click(
         _lock_step2, outputs=_run_chain_btns,

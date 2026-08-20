@@ -1056,8 +1056,16 @@ def fit_clip(in_path, out_path, target_dur):
              "-t", f"{max(target_dur,0.1):.3f}", "-ar", "24000", "-ac", "1", str(out_path)])
         return
     af = []
-    if dur > target_dur and target_dur > 0.1:
-        af.append(f"atempo={min(dur/target_dur, 1.8):.4f}")
+    if dur > target_dur and target_dur > 0.05:
+        ratio = dur / target_dur
+        # Gioi han max speedup 3.0x de giong doc van ro nghia
+        ratio = min(ratio, 3.0)
+        # Chuoi nhieu bo loc atempo vi 1 bo loc atempo cua FFmpeg chi ho tro trong khoang [0.5, 2.0]
+        while ratio > 1.8:
+            af.append("atempo=1.8")
+            ratio /= 1.8
+        if ratio > 1.01:
+            af.append(f"atempo={ratio:.4f}")
     filt = ",".join(af) if af else "anull"
     run([FFMPEG, "-y", "-i", str(in_path), "-af", filt,
          "-ar", "24000", "-ac", "1", str(out_path)])
@@ -1071,7 +1079,7 @@ def fit_clip(in_path, out_path, target_dur):
 
 
 def build_dub_track(segments, opts, workdir):
-    """Tao 1 track audio long tieng Viet, dong bo theo timestamp goc."""
+    """Tao 1 track audio long tieng Viet, dong bo chinh xac theo timestamp goc."""
     voice, rate, pitch = opts.voice, opts.rate, opts.pitch
     eng = "FPT.AI" if (getattr(opts, "tts_engine", "edge") == "fpt" and fpt_available()) else "edge-tts"
     log(f"Buoc 5: Tao giong long tieng Viet (TTS - {eng})...")
@@ -1080,13 +1088,31 @@ def build_dub_track(segments, opts, workdir):
 
     concat_items = []
     cursor = 0.0
+    num_segs = len(segments)
     for i, s in enumerate(segments):
-        gap = s["start"] - cursor
-        if gap > 0.02:
+        start_t = float(s["start"])
+        end_t = float(s["end"])
+
+        # Max slot khong vuot qua thoi diem bat dau cua doan ke tiep (chong tich tu delay)
+        if i + 1 < num_segs:
+            next_start = float(segments[i + 1]["start"])
+            avail = max(0.2, next_start - start_t)
+            slot = max(0.3, min(end_t - start_t, avail))
+        else:
+            slot = max(0.3, end_t - start_t)
+
+        # Neu cursor chua den start_t -> chen khoang lang (silence) de doan audio bat dau DUNG start_t
+        if start_t > cursor + 0.01:
+            gap = start_t - cursor
             sil = clips_dir / f"sil_{i}.wav"
             run([FFMPEG, "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
                  "-t", f"{gap:.3f}", "-ar", "24000", "-ac", "1", str(sil)])
             concat_items.append(sil)
+            cursor = start_t
+        elif cursor > start_t + 0.05:
+            # Neu clip truoc loi qua start_t, thu nho slot cua clip nay de cursor bat kip lai
+            if i + 1 < num_segs:
+                slot = max(0.2, float(segments[i + 1]["start"]) - cursor)
 
         raw = clips_dir / f"raw_{i}.mp3"
         seg_voice = s.get("voice") or voice   # giong rieng theo doan (neu auto-gender)
@@ -1107,15 +1133,14 @@ def build_dub_track(segments, opts, workdir):
             raw = None
 
         fitted = clips_dir / f"clip_{i}.wav"
-        slot = max(s["end"] - s["start"], 0.3)
         if raw and raw.exists() and ffprobe_duration(raw) > 0.05:
             fit_clip(raw, fitted, slot)
         else:
             run([FFMPEG, "-y", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
                  "-t", f"{slot:.3f}", "-ar", "24000", "-ac", "1", str(fitted)])
         concat_items.append(fitted)
-        cursor = s["start"] + ffprobe_duration(fitted)
-        print(f"    TTS doan {i+1}/{len(segments)}", flush=True)
+        cursor = cursor + ffprobe_duration(fitted)
+        print(f"    TTS doan {i+1}/{num_segs}", flush=True)
 
     listfile = workdir / "concat.txt"
     listfile.write_text("\n".join(f"file '{p.as_posix()}'" for p in concat_items),
@@ -1752,7 +1777,63 @@ def _apply_floating_edit(floating, text):
     return out
 
 
-def _phase_translate(url, name, opts: Options):
+def _prepare_segment_translations(segments, opts: Options, supplied_translation=None):
+    """Gan ban dich co san theo [n], hoac dich may neu khong duoc cung cap."""
+    if supplied_translation is None:
+        if opts.translate_ai and llm_available():
+            return translate_segments_ai(segments, opts.lang)
+        return translate_segments(segments, opts.lang)
+
+    edited = {}
+    for line in supplied_translation.splitlines():
+        match = _EDIT_LINE.match(line)
+        if match:
+            edited[int(match.group(1))] = match.group(2).strip()
+
+    expected = set(range(1, len(segments) + 1))
+    supplied = set(edited)
+    missing = sorted(index for index in expected if not edited.get(index))
+    extra = sorted(supplied - expected)
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("thieu " + ", ".join(f"[{index}]" for index in missing[:10]))
+        if extra:
+            details.append("thua " + ", ".join(f"[{index}]" for index in extra[:10]))
+        raise RuntimeError(
+            f"Ban dich khong khop {len(segments)} dong timing: " + "; ".join(details))
+
+    for index, segment in enumerate(segments, 1):
+        value = edited[index]
+        segment["vi"] = "" if value in _HIDE_TOKENS else value
+    log(f"  Da nhan san {len(segments)} dong tieng Viet -> bo qua dich AI/Google.")
+    return segments
+
+
+def _prepare_floating_translations(floating, supplied_translation):
+    """Gan chu Viet [Fn] cho cac chu troi noi ma khong goi dich may."""
+    edited = {}
+    for line in supplied_translation.splitlines():
+        match = _FLOAT_EDIT_LINE.match(line)
+        if match:
+            edited[int(match.group(1))] = match.group(2).strip()
+    missing = [index for index in range(1, len(floating) + 1) if not edited.get(index)]
+    extra = sorted(set(edited) - set(range(1, len(floating) + 1)))
+    if missing or extra:
+        details = []
+        if missing:
+            details.append("thieu " + ", ".join(f"[F{index}]" for index in missing[:10]))
+        if extra:
+            details.append("thua " + ", ".join(f"[F{index}]" for index in extra[:10]))
+        raise RuntimeError(
+            f"Ban dich chu troi noi khong khop {len(floating)} dong: " + "; ".join(details))
+    for index, item in enumerate(floating, 1):
+        value = edited[index]
+        item["vi"] = "" if value in _HIDE_TOKENS else value
+    return floating
+
+
+def _phase_translate(url, name, opts: Options, supplied_translation=None):
     """PHA 1: tai + OCR/STT + dich.
     Tra ("done", out_path) neu KHONG can sua (giu nguyen goc / khong thoai),
     hoac ("edit", {video, workdir, segments}) de co the sua ban dich roi moi ghep."""
@@ -1828,11 +1909,9 @@ def _phase_translate(url, name, opts: Options):
         if wav is None:
             wav = extract_audio(video, workdir)
         detect_genders(wav, segments, opts)
-    # Dich: uu tien AI (Groq/Gemini) cho sat nghia; khong co key -> Google Translate
-    if opts.translate_ai and llm_available():
-        segments = translate_segments_ai(segments, opts.lang)
-    else:
-        segments = translate_segments(segments, opts.lang)
+    # Co ban dich [n] do nguoi dung dan san -> dung nguyen van, chi lay timing tu OCR/Whisper.
+    # Khong co -> dich nhu pipeline cu (AI truoc, Google fallback).
+    segments = _prepare_segment_translations(segments, opts, supplied_translation)
 
     srt_path = workdir / "sub.srt"
     write_srt(segments, srt_path)
@@ -1862,7 +1941,10 @@ def _phase_translate(url, name, opts: Options):
                 top = []
         floating = (floating or []) + (top or [])
     if floating:
-        floating = _translate_floating(floating, opts)
+        if supplied_translation is None:
+            floating = _translate_floating(floating, opts)
+        else:
+            floating = _prepare_floating_translations(floating, supplied_translation)
     return ("edit", {"video": str(video), "workdir": str(workdir),
                      "segments": segments, "floating": floating})
 
@@ -1940,12 +2022,12 @@ def process_one(url, name, opts: Options):
                         data.get("floating"))
 
 
-def translate_only(url, name, opts: Options):
+def translate_only(url, name, opts: Options, supplied_translation=None):
     """PHA 1 cho che do 2 BUOC: dich xong -> luu state.json + tra ban dich de SUA TAY.
     GIU work/ (khong xoa) de buoc 2 ghep lai. Neu bat banner & chua nhap title -> tao
     san title giat tit (tu SEO) de nguoi dung SUA truoc khi ghep.
     Tra dict: {status:'done', out_path} | {status:'edit', name, n, editable, reference, banner_title}."""
-    status, data = _phase_translate(url, name, opts)
+    status, data = _phase_translate(url, name, opts, supplied_translation)
     if status == "done":
         return {"status": "done", "out_path": str(data)}
     segments = data["segments"]
@@ -1976,7 +2058,8 @@ def translate_only(url, name, opts: Options):
     floating = data.get("floating", [])
     editable = _segments_to_editable(segments, floating)
     (OUTPUT / f"{name}.edit.txt").write_text(editable, encoding="utf-8")
-    log(f"  Da dich xong {len(segments)} dong"
+    action = "Da nap ban dich co san" if supplied_translation is not None else "Da dich xong"
+    log(f"  {action} {len(segments)} dong"
         + (f" + {len(floating)} chu troi noi" if floating else "")
         + ". Sua ban dich (va title) roi bam 'Tiep tuc ghep video'.")
     return {"status": "edit", "name": name, "n": len(segments),
